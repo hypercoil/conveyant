@@ -42,6 +42,11 @@ class MaterialInferenceHandler(Enum):
     FORWARD: str = "forward"
 
 
+class CompositionParameterOrder(Enum):
+    LEFT_FIRST: str = "left_first"
+    RIGHT_FIRST: str = "right_first"
+
+
 @dataclasses.dataclass(frozen=True)
 class PrimitiveConfig:
     unused_parameter_handler: UnusedParameterHandler = (
@@ -53,6 +58,15 @@ class PrimitiveConfig:
     )
     indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
         IndeterminateOutputSpecHandler.RAISE
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class ArgSpecConfig:
+    handler: MaterialInferenceHandler = MaterialInferenceHandler.FORWARD
+    protected_keys: Collection[str] = dataclasses.field(default_factory=tuple)
+    composition_parameter_order: CompositionParameterOrder = (
+        CompositionParameterOrder.LEFT_FIRST
     )
 
 
@@ -321,14 +335,24 @@ class Primitive:
         *,
         __read_map__: Mapping[str, str] | None = None,
         __write_map__: Mapping[str, str] | None = None,
+        __consumes__: FrozenSet[str] | None = None,
+        __protected__: FrozenSet[str] | None = None,
+        __order__: CompositionParameterOrder = (
+            CompositionParameterOrder.LEFT_FIRST,
+        ),
         **params,
     ) -> Instruction:
         read_map = __read_map__ or {}
         write_map = __write_map__ or {}
-
+        consumes = __consumes__ or frozenset()
+        protected = __protected__ or frozenset()
+        order = __order__
         arg_spec = ArgumentSpec.assign(
-            prim_to_state_read=read_map,
-            prim_to_state_write=write_map,
+            __read_map__=read_map,
+            __write_map__=write_map,
+            __consumes__=consumes,
+            __protected__=protected,
+            __order__=order,
             **params,
         )
         return Instruction(
@@ -369,3 +393,360 @@ class Primitive:
 
     def __repr__(self):
         return str(self)
+
+
+@dataclasses.dataclass(frozen=True)
+class State:
+    schema: Mapping[str, Type]
+    values: Mapping[str, Any]
+
+    @classmethod
+    def empty(cls) -> State:
+        return cls(schema={}, values={})
+
+    def update(
+        self,
+        values: Mapping[str, Any],
+        schema: Mapping[str, Type] | None = None,
+    ) -> State:
+        values = {**self.values, **values}
+        schema = {**self.schema, **(schema or {})}
+        return State(schema=schema, values=values)
+
+    def consume(
+        self,
+        keys: Collection[str],
+    ) -> State:
+        return State(
+            values={k: v for k, v in self.values.items() if k not in keys},
+            schema={k: v for k, v in self.schema.items() if k not in keys},
+        )
+
+    def prepare_instruction_material(
+        self,
+        instruction: Instruction,
+    ) -> Mapping[str, Any]:
+        return {
+            name: self.values.get(name, value.default)
+            for name, value
+            in instruction.signature.parameters.items()
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class ArgumentSpec:
+    values: Mapping[str, Any]
+    prim_to_state_read: Mapping[str, str]
+    prim_to_state_write: Mapping[str, str]
+    config: ArgSpecConfig = dataclasses.field(
+        default_factory=ArgSpecConfig,
+    )
+
+    @staticmethod
+    def configure_material_inference(
+        consumes: Collection[str] | None = None,
+        protected: Collection[str] | None = None,
+        composition_parameter_order: CompositionParameterOrder = (
+            CompositionParameterOrder.LEFT_FIRST
+        ),
+    ) -> ArgSpecConfig:
+        if consumes is None and protected is not None:
+            handler = MaterialInferenceHandler.CONSUME
+            protected_keys = protected
+        elif protected is None and consumes is not None:
+            handler = MaterialInferenceHandler.FORWARD
+            protected_keys = consumes
+        elif protected is None and consumes is None:
+            handler = MaterialInferenceHandler.FORWARD
+            protected_keys = frozenset()
+        else:
+            raise ValueError(
+                "Cannot specify both ``consumes`` and ``protected``. "
+                "To protect all keys except some, use ``consumes``. "
+                "To protect some keys, use ``protected``. "
+                "By default, all keys in the signature are protected. "
+                "Specify an empty collection to ``protected`` to "
+                "consume all keys in the signature."
+            )
+        return ArgSpecConfig(
+            handler=handler,
+            protected_keys=protected_keys,
+            composition_parameter_order=composition_parameter_order,
+        )
+
+    @classmethod
+    def assign(
+        cls,
+        *,
+        __consumes__: Collection[str] | None = None,
+        __protected__: Collection[str] | None = None,
+        __read_map__: Mapping[str, Any] | None = None,
+        __write_map__: Mapping[str, Any] | None = None,
+        __order__: CompositionParameterOrder = (
+            CompositionParameterOrder.LEFT_FIRST
+        ),
+        **params,
+    ) -> ArgumentSpec:
+        config = cls.configure_material_inference(
+            consumes=__consumes__,
+            protected=__protected__,
+            composition_parameter_order=__order__,
+        )
+        return cls(
+            values=params,
+            prim_to_state_read=__read_map__ or {},
+            prim_to_state_write=__write_map__ or {},
+            config=config,
+        )
+
+    def reassign(
+        self,
+        *,
+        __consumes__: Collection[str] | None = None,
+        __protected__: Collection[str] | None = None,
+        __read_map__: Mapping[str, Any] | None = None,
+        __write_map__: Mapping[str, Any] | None = None,
+        __order__: CompositionParameterOrder = (
+            CompositionParameterOrder.LEFT_FIRST,
+        ),
+        **params,
+    ) -> ArgumentSpec:
+        params = {**self.values, **params}
+        return self.assign(
+            __consumes__=__consumes__,
+            __protected__=__protected__,
+            __read_map__=(
+                __read_map__ or self.prim_to_state_read
+            ),
+            __write_map__=(
+                __write_map__ or self.prim_to_state_write
+            ),
+            __order__=__order__,
+            **params,
+        )
+
+    @property
+    def handler(self) -> MaterialInferenceHandler:
+        return self.config.handler
+
+    @cached_property
+    def consumes(self) -> FrozenSet[str]:
+        arguments = frozenset(self.values.keys())
+        match self.handler:
+            case MaterialInferenceHandler.FORWARD:
+                return arguments.intersection(self.config.protected_keys)
+            case MaterialInferenceHandler.CONSUME:
+                return arguments.difference(self.config.protected_keys)
+
+    @cached_property
+    def protected(self) -> FrozenSet[str]:
+        arguments = frozenset(self.values.keys())
+        match self.handler:
+            case MaterialInferenceHandler.FORWARD:
+                return arguments.difference(self.config.protected_keys)
+            case MaterialInferenceHandler.CONSUME:
+                return arguments.intersection(self.config.protected_keys)
+
+    def bind_inputs(self, material: Mapping[str, Any]) -> Mapping[str, Any]:
+        binding = {
+            k: v
+            for k, v in material.items()
+            if k not in self.prim_to_state_read.values()
+        }
+        for prim_name, state_name in self.prim_to_state_read.items():
+            binding[prim_name] = material.get(
+                state_name,
+                self.values.get(prim_name),
+            )
+        return {**self.values, **binding}
+
+    def bind_outputs(self, material: Mapping[str, Any]) -> Mapping[str, Any]:
+        return {
+            self.prim_to_state_write.get(prim_name, prim_name): value
+            for prim_name, value in material.items()
+        }
+
+    def transform_signature(
+        self,
+        signature: PrimitiveSignature,
+    ) -> PrimitiveSignature:
+        parameters, output_spec = {}, {}
+        for name, param in signature.parameters.items():
+            if name in self.values:
+                param = param.replace(
+                    default=self.values[name]
+                )
+            if name in self.prim_to_state_read:
+                parameters[self.prim_to_state_read[name]] = param.replace(
+                    name=self.prim_to_state_read[name]
+                )
+            else:
+                parameters[name] = param
+        forwarded_schema = {
+            name: param
+            for name, param in parameters.items()
+            if name not in self.consumes
+        }
+        for name, param in signature.output_schema.items():
+            if name in self.prim_to_state_write:
+                output_spec[self.prim_to_state_write[name]] = param
+            else:
+                output_spec[name] = param
+        output_spec = {
+            **forwarded_schema,
+            **output_spec,
+        }
+        return PrimitiveSignature(
+            signature=inspect.Signature(
+                parameters.values(),
+                return_annotation=signature.return_annotation,
+            ),
+            output_schema=output_spec,
+        )
+
+    def __repr__(self):
+        static = [
+            f'{k}={v}'
+            for k, v in self.values.items()
+        ]
+        dynamic = [
+            f'{k} <- state.{v}'
+            for k, v in self.prim_to_state_read.items()
+        ]
+        return ', '.join(
+            [
+                *static,
+                *dynamic,
+            ]
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Instruction:
+    prim: Primitive
+    argspec: ArgumentSpec = dataclasses.field(
+        default_factory=ArgumentSpec.assign,
+    )
+
+    @cached_property
+    def signature(self) -> PrimitiveSignature:
+        return self.argspec.transform_signature(
+            signature=self.prim.signature,
+        )
+
+    @property
+    def consumes(self) -> FrozenSet[str]:
+        return self.argspec.consumes
+
+    @property
+    def protected(self) -> FrozenSet[str]:
+        return self.argspec.protected
+
+    @property
+    def composition_parameter_order(self) -> CompositionParameterOrder:
+        return self.argspec.composition_parameter_order
+
+    def run(self, state: State) -> State:
+        material = state.prepare_instruction_material(self)
+        state = state.consume(self.argspec.consumes)
+        out = self(**material)
+        return state.update(
+            out,
+            schema=self.signature.output_schema,
+        )
+
+    def __repr__(self):
+        return f'{self.prim.name}({self.argspec})'
+
+    def __call__(self, **params):
+        params = self.argspec.bind_inputs(params)
+        return self.argspec.bind_outputs(self.prim(**params))
+
+
+def compose_signature(
+    lhs: PrimitiveSignature,
+    rhs: PrimitiveSignature,
+    consumed: Collection[str],
+    order: CompositionParameterOrder = CompositionParameterOrder.LEFT_FIRST,
+) -> PrimitiveSignature:
+    lhs_requires = lhs.parameters
+    lhs_provides = lhs.output_schema
+    rhs_requires = rhs.parameters
+    rhs_provides = rhs.output_schema
+
+    occluded = lhs_provides.intersection(rhs_requires)
+    match order:
+        case CompositionParameterOrder.LEFT_FIRST:
+            merged_requires = {
+                **lhs_requires,
+                **rhs_requires,
+            }
+        case CompositionParameterOrder.RIGHT_FIRST:
+            merged_requires = {
+                **rhs_requires,
+                **lhs_requires,
+            }
+
+    requires = {
+        k: v for k, v in merged_requires.items() if k not in occluded
+    }
+    provides = {
+        **{k: v for k, v in lhs_provides.items() if k not in consumed},
+        **rhs_provides,
+    }
+    return PrimitiveSignature(
+        signature=inspect.Signature(
+            parameters=requires.values(),
+            return_annotation=tuple(provides.values()),
+        ),
+        output_schema=provides,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Conveyance:
+    instructions: list[Instruction]
+    returns: Sequence[str] | None = None
+
+    @cached_property
+    def signature(self) -> PrimitiveSignature:
+        signature = self.instructions[0].signature
+        for instruction in self.instructions[1:]:
+            signature = compose_signature(
+                lhs=signature,
+                rhs=instruction.signature,
+                consumed=instruction.consumes,
+                order=instruction.composition_parameter_order,
+            )
+        if self.returns is not None:
+            output_schema = {
+                k: v
+                for k, v in signature.output_schema.items()
+                if k in self.returns
+            }
+            signature = dataclasses.replace(
+                signature,
+                output_schema=output_schema,
+            )
+        return signature
+
+    @property
+    def parameters(self) -> Mapping[str, inspect.Parameter]:
+        return self.signature.parameters
+
+    @property
+    def output_schema(self) -> Mapping[str, Any]:
+        return self.signature.output_schema
+
+    def run(self, **params) -> Mapping[str, Any]:
+        state = State(schema=self.signature.parameters, values=params)
+        for instruction in self.instructions:
+            state = instruction.run(state)
+        if self.returns is None:
+            return state.values
+        returns = {
+            k: v
+            for k, v in state.values.items()
+            if k in self.returns
+        }
+        return returns
