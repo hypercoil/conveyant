@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import dataclasses
 import inspect
 import warnings
@@ -10,9 +12,12 @@ from typing import (
     Callable,
     Collection,
     FrozenSet,
+    Iterator,
+    List,
     Mapping,
     Protocol,
     Sequence,
+    Tuple,
     Type,
     get_args,
     get_origin,
@@ -84,7 +89,7 @@ class PrimitiveConfig:
         TypeCollisionHandler.USER_SPEC
     )
     indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
-        IndeterminateOutputSpecHandler.RAISE
+        IndeterminateOutputSpecHandler.FALLBACK
     )
     meta: bool = False
 
@@ -109,6 +114,10 @@ class MapConfig:
 
 @dataclasses.dataclass(frozen=True)
 class NamedDimensions:
+    """
+    Wraps a mapping from parameter names to dimension names.
+    Each parameter can have one or more dimensions.
+    """
     dims: Mapping[str, str | tuple[str, ...]]
 
     @classmethod
@@ -201,6 +210,10 @@ class DimSpec:
     def dim_provenance_map(
         spec: Mapping[str, str | tuple[str, ...]],
     ) -> Mapping[str, tuple[str, ...]]:
+        """
+        Returns a mapping from dimension names to the parameter names that
+        use those dimensions. ie effectively inverting the mapping in spec.
+        """
         dims = {}
         for k, v in spec.items():
             if isinstance(v, tuple):
@@ -212,13 +225,19 @@ class DimSpec:
 
     @property
     def input_dims(self) -> Mapping[str, tuple[str, ...]]:
+        #TODO: Consider wrapping a method with a cachable return type
         return self.dim_provenance_map(self.inputs.dims)
 
     @property
     def output_dims(self) -> Mapping[str, tuple[str, ...]]:
+        #TODO: Consider wrapping a method with a cachable return type
         return self.dim_provenance_map(self.outputs.dims)
 
-    def infer_dims(self, var: str) -> tuple[str, ...]:
+    def infer_spanning_params(self, var: str) -> tuple[str, ...]:
+        """
+        Given an output variable, infer the parameters that provide the
+        dimensions of that variable.
+        """
         dim_names = self.outputs.dims[var]
         return sum(
             [self.input_dims[e] for e in dim_names],
@@ -246,6 +265,8 @@ class PrimitiveSignature:
 class InstructionProtocol(Protocol):
     signature: PrimitiveSignature
     dim_spec: DimSpec
+    consumes: set[str]
+    composition_parameter_order: CompositionParameterOrder
 
     def run(self, state: State) -> State:
         ...
@@ -340,8 +361,22 @@ class Primitive:
 
     def configure(self, **params) -> Primitive:
         cfg = PrimitiveConfig(**params)
-        # TODO: Does this re-run __post_init__ appropriately?
-        return dataclasses.replace(self, cfg=cfg)
+        # Note: The first __post_init__ digests the output_spec, so calling
+        #       configure will *not* effectively change the configuration of
+        #       the IndeterminateOutputSpecHandler, for example.
+        if (
+            cfg.indeterminate_output_spec_handler
+            != self.cfg.indeterminate_output_spec_handler
+        ):
+            warnings.warn(
+                "indeterminate_output_spec_handler cannot be changed after "
+                "initialisation. Initialise with the desired handler."
+            )
+        return dataclasses.replace(
+            self,
+            cfg=cfg,
+            output_spec=self.output_schema,
+        )
 
     def set_dim(
         self,
@@ -354,6 +389,7 @@ class Primitive:
                 inputs=inputs,
                 outputs=outputs,
             ),
+            output_spec=self.output_schema,
         )
 
     @property
@@ -439,7 +475,7 @@ class Primitive:
             TypeCollisionHandler.USER_SPEC
         ),
         indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
-            IndeterminateOutputSpecHandler.RAISE
+            IndeterminateOutputSpecHandler.FALLBACK
         )
     ) -> Mapping[str, Type]:
         if output_spec is None:
@@ -451,27 +487,30 @@ class Primitive:
             # TODO: Should we handle this in a finer-grained manner when
             #       raw_annot is a sequence, since we might at least be
             #       able to preserve type inference?
-            return self.indeterminate_output_spec(
+            return Primitive.indeterminate_output_spec(
                 indeterminate_output_spec_handler,
             )
 
         if isinstance(output_spec, (list, tuple)):
             spec_dict = {}
             for i, name in enumerate(output_spec):
-                t = annot_types[i] if i < len(annot_types) else Any
+                if annot_types is not None and i < len(annot_types):
+                    t = annot_types[i]
+                else:
+                    t = Any
                 spec_dict[name] = t
             return spec_dict
 
         if isinstance(output_spec, dict):
             if annot_types is not None:
-                output_spec = self.resolve_annot_collisions(
+                output_spec = Primitive.resolve_annot_collisions(
                     user_spec=output_spec,
                     orig_annot=annot_types,
                     type_collision_handler=type_collision_handler,
                 )
             return output_spec
 
-        return self.indeterminate_output_spec(
+        return Primitive.indeterminate_output_spec(
             indeterminate_output_spec_handler,
         )
 
@@ -484,7 +523,7 @@ class Primitive:
         ),
     ) -> Mapping[str, Type]:
         output_spec = {}
-        for i, (k, new_annot) in user_spec.items():
+        for i, (k, new_annot) in enumerate(user_spec.items()):
             existing_annot = orig_annot[i]
             if new_annot != existing_annot:
                 match type_collision_handler:
@@ -507,7 +546,7 @@ class Primitive:
     @staticmethod
     def indeterminate_output_spec(
         indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
-            IndeterminateOutputSpecHandler.RAISE
+            IndeterminateOutputSpecHandler.FALLBACK
         ),
     ) -> Mapping[str, Type]:
         match indeterminate_output_spec_handler:
@@ -523,16 +562,40 @@ class Primitive:
     def separate_params(
         valid: Collection[str],
         params: Mapping[str, Any],
+        variadic_kw_handler: VariadicKWHandler = (
+            VariadicKWHandler.AS_MAPPING
+        ),
     ) -> Tuple[
         Mapping[str, Any], Mapping[str, Any]
     ]:
+        params = {**params}
+
         valid_params, extra_params = {}, {}
-        for k, v in params.items():
-            if k in valid:
-                valid_params[k] = v
-            else:
-                extra_params[k] = v
-        return valid_params, extra_params
+        variadic_pos_group, variadic_kw_group = [], {}
+        for k, v in valid.items():
+            match v.kind, variadic_kw_handler:
+                case (inspect.Parameter.VAR_POSITIONAL, _):
+                    variadic_pos_group = params.pop(k, [])
+                case (
+                    inspect.Parameter.VAR_KEYWORD,
+                    VariadicKWHandler.AS_MAPPING
+                ):
+                    variadic_kw_group = params.pop(k, {})
+                case (
+                    inspect.Parameter.VAR_KEYWORD,
+                    VariadicKWHandler.AS_VARIADIC
+                ):
+                    variadic_kw_group = params
+                case _:
+                    if k in params:
+                        valid_params[k] = params.pop(k)
+        extra_params = params
+        return (
+            valid_params,
+            extra_params,
+            variadic_pos_group,
+            variadic_kw_group,
+        )
 
     def bind(
         self,
@@ -565,9 +628,12 @@ class Primitive:
         )
 
     def __call__(self, **params):
-        valid_params, extra_params = self.separate_params(
-            valid=inspect.signature(self.fn).parameters,
-            params=params,
+        valid_params, extra_params, variadic_pos_group, variadic_kw_group = (
+            self.separate_params(
+                valid=inspect.signature(self.fn).parameters,
+                params=params,
+                variadic_kw_handler=self.cfg.variadic_kw_handler,
+            )
         )
         if self.cfg.unused_parameter_handler == UnusedParameterHandler.RAISE:
             if extra_params:
@@ -576,7 +642,11 @@ class Primitive:
                     f"{extra_params.keys()}"
                 )
         # bound_params = self.signature.bind(**valid_params).apply_defaults()
-        out = self.fn(**valid_params)
+        out = self.fn(
+            *variadic_pos_group,
+            **valid_params,
+            **variadic_kw_group,
+        )
         if len(self.signature.output_schema) == 0:
             out = {}
         elif len(self.signature.output_schema) == 1:
@@ -650,14 +720,14 @@ class State:
         self,
         instruction: Instruction,
     ) -> Mapping[str, Any]:
-        result = {
+        material = {
             name: self.values.get(name, value.default)
             for name, value
             in instruction.signature.parameters.items()
         }
         if instruction.prim.cfg.meta:
-            result['__state__'] = self
-        return result
+            material['__state__'] = self
+        return material
 
     @cached_property
     def _available_dims_and_levels(self) -> tuple[
@@ -1098,7 +1168,6 @@ class State:
         else:
             map_dims = map_spec.output_dims.keys()
             input_dims = map_spec.input_dims
-        _break = ("batched0" in sum(map_spec.input_dims.values(), ()))
         all_dims_ordered = {}
         for map_dim in map_dims:
             state_dims_and_levels = tuple(
@@ -1139,8 +1208,6 @@ class State:
         ]))
         dims = sum(dims, ())
         coords = State.value_outer_iter(coords)
-        if _break:
-            breakpoint()
         return (
             tuple(all_dims_ordered.keys()),
             State.select_dims(all_dims_ordered.keys(), dims, coords),
@@ -1164,7 +1231,7 @@ class BatchLevels:
     batch: Batch
 
     def __getitem__(self, name: str) -> Any:
-        return [f for e in self.batch.list_coords(name) for f in e]
+        return tuple(f for e in self.batch.list_coords(name) for f in e)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1196,15 +1263,13 @@ class Batch:
 
     def list_coords(
         self,
-        dim: str | Sequence[str] | None = None,
+        *dim: Sequence[str],
     ) -> list[tuple[Any, ...]]:
-        if dim is None:
+        if not dim:
             return list(self.coords)
         else:
-            if isinstance(dim, str):
-                if dim not in self.dims:
-                    return []
-                dim = (dim,)
+            if len(dim) == 1 and dim[0] not in self.dims:
+                return []
             ixs = [self.dims.index(d) for d in dim]
             all = {
                 tuple(coord[ix] for ix in ixs): None
@@ -1411,6 +1476,31 @@ class ArgumentSpec:
             output_schema=output_spec,
         )
 
+    def transform_dim_spec(self, dim_spec: DimSpec) -> DimSpec:
+        """
+        Transforms dim_spec based on binding maps.
+        """
+        new_inputs = {}
+        for name, dims in dim_spec.inputs.dims.items():
+            if name in self.prim_to_state_read:
+                new_key = self.prim_to_state_read[name]
+                new_inputs[new_key] = dims
+            else:
+                new_inputs[name] = dims
+
+        new_outputs = {}
+        for name, dims in dim_spec.outputs.dims.items():
+            if name in self.prim_to_state_write:
+                new_key = self.prim_to_state_write[name]
+                new_outputs[new_key] = dims
+            else:
+                new_outputs[name] = dims
+
+        return DimSpec(
+            inputs=NamedDimensions(new_inputs),
+            outputs=NamedDimensions(new_outputs),
+        )
+
     def __repr__(self):
         static = [
             f'{k}={v}'
@@ -1439,6 +1529,12 @@ class Instruction:
     def signature(self) -> PrimitiveSignature:
         return self.argspec.transform_signature(
             signature=self.prim.signature,
+        )
+
+    @cached_property
+    def dim_spec(self) -> DimSpec:
+        return self.argspec.transform_dim_spec(
+            dim_spec=self.prim.dim_spec,
         )
 
     @cached_property
@@ -1477,10 +1573,10 @@ class Instruction:
             schema=self.signature.output_schema,
         )
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f'{self.prim.name}({self.argspec})'
 
-    def __call__(self, **params):
+    def __call__(self, **params) -> Mapping[str, Any]:
         params = self.argspec.bind_inputs(params)
         return self.argspec.bind_outputs(self.prim(**params))
 
@@ -1494,8 +1590,11 @@ class Map:
     )
 
     @classmethod
-    def over(cls, *dims) -> callable:
-        input_spec = NamedDimensions.spec(**{e: e for e in dims})
+    def over(cls, *dims, **dim_map) -> callable:
+        input_spec = NamedDimensions.spec(
+            **{e: e for e in dims},
+            **dim_map,
+        )
         all_dims = tuple(input_spec.unique)
 
         def _map(instruction: InstructionProtocol) -> Map:
@@ -1517,6 +1616,34 @@ class Map:
     def signature(self) -> PrimitiveSignature:
         return self.instruction.signature
 
+    @property
+    def dim_spec(self) -> DimSpec:
+        # The Map's own spec defines the External dimensions.
+        # The Instruction's spec defines the Internal dimensions.
+        # We need to merge them.
+        # For Inputs:
+        #   If Map iterates 'k' over dim 'd', and Instruction expects 'k' to have dim 'internal',
+        #   result is 'k' : ('d', 'internal').
+        return compose_dims(
+            self.spec,
+            self.instruction.dim_spec,
+            consumed=set(), # Map doesn't consume in the flow sense between spec and inner
+            # Actually, this isn't strictly sequential composition. It's structural embedding.
+            # But mathematically, if we view Map as Pre-Process -> Inner -> Post-Process,
+            # it works similarly.
+            # However, simpler logic: Union of requirements.
+            # dim_spec.inputs = join(self.spec.inputs, inner.inputs)
+        )
+
+
+    @property
+    def consumes(self) -> set[str]:
+        return self.instruction.consumes
+
+    @property
+    def composition_parameter_order(self) -> CompositionParameterOrder:
+        return self.instruction.composition_parameter_order
+
     def configure(self, **params) -> Map:
         cfg = MapConfig(**params)
         return dataclasses.replace(self, cfg=cfg)
@@ -1530,13 +1657,14 @@ class Map:
             _, out = self.instruction._run_no_update(slc)
             for k, v in out.items():
                 var_coords = {
-                    e: coords_mapping[e] for e in self.spec.infer_dims(k)
+                    e: coords_mapping[e]
+                    for e in self.spec.infer_spanning_params(k)
                 }
                 batched_results[k][tuple(var_coords.values())] = v
         state = state.consume(self.instruction.consumes)
         update = {
             k: Batch(
-                dims=self.spec.infer_dims(k),
+                dims=self.spec.infer_spanning_params(k),
                 coords=list(batched_results[k].keys()),
                 values=list(batched_results[k].values()),
             )
@@ -1616,6 +1744,35 @@ class Conveyance:
             )
         return signature
 
+    @cached_property
+    def dim_spec(self) -> DimSpec:
+        if not self.instructions:
+            return DimSpec.empty()
+            
+        d_spec = self.instructions[0].dim_spec
+        for instruction in self.instructions[1:]:
+            d_spec = compose_dims(
+                lhs=d_spec,
+                rhs=instruction.dim_spec,
+                consumed=instruction.consumes,
+                order=instruction.composition_parameter_order,
+            )
+        # TODO: Handle self.returns filtering for dims?
+        # If we hide return values, we technically hide their dimensions too?
+        # For now, let's leave them visible in dim_spec for debugging, 
+        # or filter them if desired. Logic suggests filtering.
+        if self.returns is not None:
+             output_dims = {
+                k: v
+                for k, v in d_spec.outputs.dims.items()
+                if k in self.returns
+            }
+             d_spec = dataclasses.replace(
+                 d_spec,
+                 outputs=NamedDimensions(output_dims)
+             )
+        return d_spec
+
     @property
     def parameters(self) -> Mapping[str, inspect.Parameter]:
         return self.signature.parameters
@@ -1642,7 +1799,13 @@ class Conveyance:
         return state, result
 
     def __call__(self, **params) -> Mapping[str, Any]:
-        state = State(schema=self.signature.parameters, values=params)
+        state = State(
+            schema={
+                k: v.annotation
+                for k, v in self.signature.parameters.items()
+            },
+            values=params,
+        )
         state = self.run(state)
         if self.returns is None:
             return state.values
