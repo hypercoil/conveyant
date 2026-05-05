@@ -24,47 +24,47 @@ from typing import (
 )
 
 
-class UnusedParameterHandler(Enum):
-    RAISE: str = "raise"
-    IGNORE: str = "ignore"
-    FORWARD: str = "forward"
+class UnusedParameterHandler(str, Enum):
+    RAISE = "raise"
+    IGNORE = "ignore"
+    FORWARD = "forward"
 
 
-class TypeCollisionHandler(Enum):
-    USER_SPEC: str = "user_spec"
-    ORIG_ANNOT: str = "orig_annot"
+class TypeCollisionHandler(str, Enum):
+    USER_SPEC = "user_spec"
+    ORIG_ANNOT = "orig_annot"
 
 
-class VariadicKWHandler(Enum):
-    AS_MAPPING: str = "as_mapping"
-    AS_VARIADIC: str = "as_variadic"
+class VariadicKWHandler(str, Enum):
+    AS_MAPPING = "as_mapping"
+    AS_VARIADIC = "as_variadic"
 
 
-class IndeterminateOutputSpecHandler(Enum):
-    RAISE: str = "raise"
-    FALLBACK: str = "fallback"
+class IndeterminateOutputSpecHandler(str, Enum):
+    RAISE = "raise"
+    FALLBACK = "fallback"
 
 
-class MaterialInferenceHandler(Enum):
-    CONSUME: str = "consume"
-    FORWARD: str = "forward"
+class MaterialInferenceHandler(str, Enum):
+    CONSUME = "consume"
+    FORWARD = "forward"
 
 
-class CompositionParameterOrder(Enum):
-    LEFT_FIRST: str = "left_first"
-    RIGHT_FIRST: str = "right_first"
+class CompositionParameterOrder(str, Enum):
+    LEFT_FIRST = "left_first"
+    RIGHT_FIRST = "right_first"
 
 
-class WeaveType(Enum):
-    MAXIMAL: str = "maximal"
-    MINIMAL: str = "minimal"
-    STRICT: str = "strict"
+class WeaveType(str, Enum):
+    MAXIMAL = "maximal"
+    MINIMAL = "minimal"
+    STRICT = "strict"
 
 
-class ResolvedIncompleteStateHandler(Enum):
-    RAISE: str = "raise"
-    SKIP: str = "skip"
-    TRY_DEFAULT: str = "try_default"
+class ResolvedIncompleteStateHandler(str, Enum):
+    RAISE = "raise"
+    SKIP = "skip"
+    TRY_DEFAULT = "try_default"
 
 
 class IncompleteStateSentinel:
@@ -179,25 +179,30 @@ class DimSpec:
     def __post_init__(self):
         input_dims = self.input_dims
         output_dims = self.output_dims
-        for dim_name in output_dims.keys():
-            # TODO: Perhaps there are some cases where we should allow de novo
-            #       creation of dimensions? In most cases I can think of, this
-            #       should create separate output arguments rather than a new
-            #       dimension, but perhaps for cases like running many
-            #       simulations without any particular order, it might be
-            #       useful to allow de novo creation of dimensions.
-            #
-            #       Another more immediately relevant case might be pagination
-            #       of results (e.g., in hyve figures), where we might want to
-            #       create a new dimension for each page of results.
-            assert dim_name in input_dims, (
-                f"Output dimension {dim_name} is not present in input "
-                "dimensions"
-            )
+        # De novo output dims are permitted: any output dim not
+        # found among the input dims is treated as fresh. The
+        # runtime auto-wraps list/tuple outputs into a Batch keyed
+        # on that fresh dim. See ``Instruction._run_no_update``.
         dims = {}
         for dim_name, dim_prov in input_dims.items():
-            dims[dim_name] = dim_prov + output_dims.get(dim_name, tuple())
-        object.__setattr__(self, "dims", dims)
+            dims[dim_name] = dim_prov + output_dims.get(
+                dim_name, tuple()
+            )
+        for dim_name, dim_prov in output_dims.items():
+            if dim_name not in input_dims:
+                dims[dim_name] = dim_prov
+        object.__setattr__(self, 'dims', dims)
+
+    @property
+    def fresh_output_dims(self) -> set[str]:
+        """Output dim names with no matching input dim.
+
+        These dims are *de novo*: produced by the primitive itself
+        rather than carried in from the input. The runtime wraps
+        list/tuple values for such outputs into a ``Batch`` keyed
+        on the fresh dim.
+        """
+        return set(self.output_dims) - set(self.input_dims)
 
     @classmethod
     def empty(cls) -> "DimSpec":
@@ -669,24 +674,127 @@ class Primitive:
         return str(self)
 
 
-@dataclasses.dataclass
-class _DimRefsEphemeral:
+Relation = tuple[tuple[str, ...], list[tuple[Any, ...]]]
+TaggedRow = tuple[bool, tuple[Any, ...]]
+TaggedRelation = tuple[tuple[str, ...], list[TaggedRow]]
+
+
+def natural_outer_join(
+    rel_a: TaggedRelation,
+    rel_b: TaggedRelation,
+) -> TaggedRelation:
+    """Hash-join two tagged relations on shared columns.
+
+    Rows missing on either side are emitted with ``complete=False``
+    and ``IncompleteStateSentinel`` instances filling the absent
+    side's exclusive columns. Rows matched on both sides are tagged
+    with the conjunction of their incoming tags. Output column order
+    is ``common + only_a + only_b``.
     """
-    Mutable, ephemeral dimension references.
+    cols_a, rows_a = rel_a
+    cols_b, rows_b = rel_b
+    set_a, set_b = set(cols_a), set(cols_b)
+    common = sorted(set_a & set_b)
+    only_a = [c for c in cols_a if c not in common]
+    only_b = [c for c in cols_b if c not in common]
+    out_cols = tuple(common + only_a + only_b)
 
-    Used only in the context of resolving the cover graph.
+    idx_common_a = [cols_a.index(c) for c in common]
+    idx_common_b = [cols_b.index(c) for c in common]
+    idx_only_a = [cols_a.index(c) for c in only_a]
+    idx_only_b = [cols_b.index(c) for c in only_b]
+
+    buckets_b: dict[
+        tuple[Any, ...], list[TaggedRow]
+    ] = {}
+    for tag, row in rows_b:
+        key = tuple(row[i] for i in idx_common_b)
+        val = tuple(row[i] for i in idx_only_b)
+        buckets_b.setdefault(key, []).append((tag, val))
+
+    out_rows: list[TaggedRow] = []
+    matched_b: set[tuple[Any, ...]] = set()
+    for tag_a, row in rows_a:
+        key = tuple(row[i] for i in idx_common_a)
+        val_a = tuple(row[i] for i in idx_only_a)
+        if key in buckets_b:
+            matched_b.add(key)
+            for tag_b, val_b in buckets_b[key]:
+                out_rows.append(
+                    (tag_a and tag_b, key + val_a + val_b)
+                )
+        else:
+            out_rows.append(
+                (
+                    False,
+                    key
+                    + val_a
+                    + tuple(
+                        IncompleteStateSentinel() for _ in only_b
+                    ),
+                )
+            )
+    for key, tagged_vals in buckets_b.items():
+        if key in matched_b:
+            continue
+        for _, val_b in tagged_vals:
+            out_rows.append(
+                (
+                    False,
+                    key
+                    + tuple(
+                        IncompleteStateSentinel() for _ in only_a
+                    )
+                    + val_b,
+                )
+            )
+    return out_cols, out_rows
+
+
+def join_batch_relations(
+    relations: Sequence[TaggedRelation],
+) -> TaggedRelation:
+    """Reduce a sequence of tagged relations via natural outer join."""
+    return reduce(natural_outer_join, relations)
+
+
+def apply_incomplete_handler(
+    handler: ResolvedIncompleteStateHandler,
+    relation: TaggedRelation,
+) -> Relation:
+    """Apply policy to incomplete rows, returning a plain relation.
+
+    - ``RAISE``: raises ``IncompleteStateError`` if any row was
+      tagged ``complete=False``.
+    - ``SKIP``: drops incomplete rows.
+    - ``TRY_DEFAULT``: keeps all rows; ``IncompleteStateSentinel``
+      values are replaced by ``FallbackToDefault``.
     """
-    lookup: dict[str, str]
-
-    @classmethod
-    def reflexive(cls, keys: Iterable[str]) -> _DimRefsEphemeral:
-        return cls({k: k for k in keys})
-
-    def update(self, key: str, value: str):
-        self.lookup[key] = value
-
-    def resolve(self, key: str) -> str:
-        return self.lookup[key]
+    cols, tagged_rows = relation
+    match handler:
+        case ResolvedIncompleteStateHandler.RAISE:
+            for complete, _ in tagged_rows:
+                if not complete:
+                    raise IncompleteStateError(
+                        'State cover is incomplete; one or more '
+                        'iteration coordinates have no support in '
+                        'the relevant batches.'
+                    )
+            return cols, [row for _, row in tagged_rows]
+        case ResolvedIncompleteStateHandler.SKIP:
+            return cols, [
+                row for complete, row in tagged_rows if complete
+            ]
+        case ResolvedIncompleteStateHandler.TRY_DEFAULT:
+            return cols, [
+                tuple(
+                    FallbackToDefault
+                    if isinstance(v, IncompleteStateSentinel)
+                    else v
+                    for v in row
+                )
+                for _, row in tagged_rows
+            ]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -812,406 +920,103 @@ class State:
                 ]
                 return list(zip(*_children))
 
-    @staticmethod
-    def value_outer_iter(
-        values: Tuple[List[Any]],
-        acc: Tuple[Any] = (),
-    ) -> Iterator[Tuple[Any, ...]]:
-        if not values:
-            yield acc
-        else:
-            for v in values[0]:
-                yield from State.value_outer_iter(
-                    values[1:],
-                    (*acc, *v),
-                )
-
-    @staticmethod
-    def flatten_structure(
-        structure: tuple[tuple[Any, ...] | Any, ...],
-    ) -> Callable[
-        [tuple[tuple[Any, ...] | Any, ...]],
-        tuple[Any, ...]
-    ]:
-        def _flatten_helper(
-            values: tuple[tuple[Any, ...] | Any, ...],
-        ) -> Iterator[Any]:
-            for s, v in zip(structure, values):
-                if isinstance(s, tuple):
-                    yield from v
-                else:
-                    yield v
-
-        def _flatten(
-            values: tuple[tuple[Any, ...] | Any, ...],
-        ) -> tuple[Any, ...]:
-            return tuple(_flatten_helper(values))
-
-        return _flatten
-
-    @staticmethod
-    def init_cover_graph(
-        var_coords: dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]],
-    ) -> dict[str, tuple[tuple[str, set[str]], ...]]:
-        cover_graph = {}
-        for src in var_coords:
-            shared_dims = [
-                (
-                    dst,
-                    set(var_coords[src][0]).intersection(
-                        var_coords[dst][0]
-                    )
-                )
-                for dst in var_coords if dst != src
-            ]
-            cover_graph[src] = tuple(
-                (dst, dims)
-                for dst, dims in shared_dims
-                if dims
-            )
-        return cover_graph
-
-    @staticmethod
-    def natural_outer_join(
-        rel_1: tuple[tuple[str, ...], list[tuple[Any, ...]]],
-        rel_2: tuple[tuple[str, ...], list[tuple[Any, ...]]],
-    ) -> tuple[tuple[str, ...], list[tuple[Any, ...]]]:
-        attrs_1, levels_1 = rel_1
-        attrs_2, levels_2 = rel_2
-
-        common_attrs = sorted(list(set(attrs_1).intersection(attrs_2)))
-        attrs_unique_1 = [e for e in attrs_1 if e not in common_attrs]
-        attrs_unique_2 = [e for e in attrs_2 if e not in common_attrs]
-        attrs = tuple(common_attrs + attrs_unique_1 + attrs_unique_2)
-
-        idx_common_1 = [attrs_1.index(e) for e in common_attrs]
-        idx_common_2 = [attrs_2.index(e) for e in common_attrs]
-        idx_unique_1 = [attrs_1.index(e) for e in attrs_unique_1]
-        idx_unique_2 = [attrs_2.index(e) for e in attrs_unique_2]
-
-        rel_2_hash = {}
-        for record in levels_2:
-            key = tuple(record[i] for i in idx_common_2)
-            val = tuple(record[i] for i in idx_unique_2)
-            rel_2_hash[key] = rel_2_hash.get(key, []) + [val]
-
-        levels = []
-        covered_by_rel_1 = set()
-        for record in levels_1:
-            key = tuple(record[i] for i in idx_common_1)
-            val1 = tuple(record[i] for i in idx_unique_1)
-            if key in rel_2_hash:
-                covered_by_rel_1.add(key)
-                for val2 in rel_2_hash[key]:
-                    levels.append(key + val1 + val2)
-            else:
-                levels.append(
-                    key + val1 + tuple(
-                        IncompleteStateSentinel() for _ in attrs_unique_2
-                    )
-                )
-
-        for key, vals in rel_2_hash.items():
-            if key not in covered_by_rel_1:
-                for val in vals:
-                    levels.append(key + tuple(
-                        IncompleteStateSentinel() for _ in attrs_unique_1
-                    ) + val)
-
-        return attrs, levels
-
-    @staticmethod
-    def select_dims(
-        select: Sequence[str],
-        dims: Sequence[str],
-        levels: Sequence[Sequence[Any]],
-    ) -> list[tuple[Any, ...]]:
-        # if set(select).intersection(dims) == set(dims):
-        #     return levels
-        indices = [dims.index(e) for e in select if e in dims]
-        return [tuple(l[i] for i in indices) for l in levels]
-
-    @staticmethod
-    def resolve_cover_target(
-        check: tuple[tuple[str, set[str]], ...],
-        coords: dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]],
-        fallback_coords: dict[
-            str, tuple[tuple[str, ...], list[tuple[Any, ...]]]
-        ],
-    ) -> tuple[
-        dict[str, bool],
-        tuple[tuple[str, ...], list[tuple[Any, ...]]],
-        tuple[tuple[str, ...], list[tuple[Any, ...]]],
-    ]:
-        merge = {dim: dim in coords for (dim, _) in check}
-        full_target = reduce(
-            State.natural_outer_join,
-            [
-                coords.get(dim, fallback_coords[dim])
-                for (dim, _) in check
-            ]
-        )
-        columns = tuple({
-            s: None for (_, select) in check for s in select
-        })
-        selected_target = (
-            columns,
-            State.select_dims(
-                columns,
-                *full_target,
-            ),
-        )
-        return merge, full_target, selected_target
-
-    @staticmethod
-    def handle_incomplete_levels(
-        handler: ResolvedIncompleteStateHandler,
-        max_levels: Sequence[Any],
-        cover_levels: Sequence[Any],
-        target_levels: Sequence[Any],
-    ) -> list[tuple[Any, ...]]:
-        match handler:
-            case ResolvedIncompleteStateHandler.RAISE:
-                raise IncompleteStateError("Incomplete state")
-            case ResolvedIncompleteStateHandler.TRY_DEFAULT:
-                levels = [
-                    tuple(
-                        FallbackToDefault
-                        if isinstance(val, IncompleteStateSentinel)
-                        else val
-                        for val in level
-                    )
-                    for level in max_levels
-                ]
-            case ResolvedIncompleteStateHandler.SKIP:
-                covered_levels = set(cover_levels).intersection(
-                    target_levels,
-                )
-                levels = [
-                    all for all, select in zip(
-                        max_levels,
-                        cover_levels,
-                    ) if (
-                        select in covered_levels
-                        and not any(
-                            isinstance(val, IncompleteStateSentinel)
-                            for val in all
-                        )
-                    )
-                ]
-        return levels
-
-    @staticmethod
-    def resolve_merge(
-        merge: dict[str, bool],
-        coords: dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]],
-        dim_refs: _DimRefsEphemeral,
-        dim_name: str,
-    ):
-        # Note: Bookkeeping handled via side effects.
-        # Because of the natural join, we no longer need to separately
-        # track the dimensions we merge.
-        for dim, to_merge in merge.items():
-            if to_merge:
-                del coords[dim]
-                dim_refs.update(dim, dim_name)
-
-    @staticmethod
-    def resolve_cover(
-        cover_target: tuple[tuple[str, ...], list[tuple[Any, ...]]],
-        cover: tuple[tuple[str, ...], list[tuple[Any, ...]]],
-        handler: ResolvedIncompleteStateHandler,
-        merge: dict[str, bool],
-        dim_name: str,
-        dim_refs: _DimRefsEphemeral,
-        coords: dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]],
-        full_cover_target: tuple[
-            tuple[str, ...], list[tuple[Any, ...]]
-        ] | None = None,
-    ) -> tuple[tuple[str, ...], list[tuple[Any, ...]]]:
-        cover_dims, cover_levels = cover
-        target_dims, target_levels = cover_target
-        if not any(merge.values()):
-            dims = tuple(set(cover_dims).intersection(target_dims))
-            # Check: Is this repeating work?
-            target_selected = State.select_dims(dims, *cover_target)
-            cover_selected = State.select_dims(dims, *cover)
-            if set(target_selected) == set(cover_selected):
-                return cover
-            levels = State.handle_incomplete_levels(
-                handler,
-                max_levels=cover_levels,
-                cover_levels=cover_selected,
-                target_levels=target_selected,
-            )
-            return cover_dims, levels
-        else:
-            max_dims, max_levels = State.natural_outer_join(
-                cover,
-                full_cover_target,
-            )
-            target_levels = State.select_dims(
-                cover_dims,
-                max_dims,
-                max_levels,
-            )
-            if set(target_levels) == set(cover_levels):
-                match handler:
-                    case ResolvedIncompleteStateHandler.RAISE:
-                        if any(
-                            isinstance(val, IncompleteStateSentinel)
-                            for val in max_levels
-                        ):
-                            raise IncompleteStateError("Incomplete state")
-                        levels = max_levels
-                    case ResolvedIncompleteStateHandler.TRY_DEFAULT:
-                        levels = [
-                            tuple(
-                                FallbackToDefault
-                                if isinstance(val, IncompleteStateSentinel)
-                                else val
-                                for val in level
-                            )
-                            for level in max_levels
-                        ]
-                    case ResolvedIncompleteStateHandler.SKIP:
-                        levels = [
-                            e for e in max_levels if not any(
-                                isinstance(val, IncompleteStateSentinel)
-                                for val in e
-                            )
-                        ]
-                State.resolve_merge(
-                    merge=merge,
-                    coords=coords,
-                    dim_refs=dim_refs,
-                    dim_name=dim_name,
-                )
-                return max_dims, levels
-
-            levels = State.handle_incomplete_levels(
-                handler,
-                max_levels=max_levels,
-                cover_levels=target_levels,
-                target_levels=cover_levels,
-            )
-            State.resolve_merge(
-                merge=merge,
-                coords=coords,
-                dim_refs=dim_refs,
-                dim_name=dim_name,
-            )
-            return max_dims, levels
-
-    @staticmethod
-    def resolve_duplicate_dims(
-        var_coords: dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]],
-        resolved_incomplete_state_handler: ResolvedIncompleteStateHandler,
-    ) -> dict[str, tuple[tuple[str, ...], list[tuple[Any, ...]]]]:
-        counts = Counter()
-        for dims, _ in var_coords.values():
-            for dim in dims:
-                counts[dim] += 1
-        max_count = max(counts.values())
-        if max_count <= 1:
-            return var_coords
-
-        cover_graph = State.init_cover_graph(var_coords)
-        dims_to_traverse = sorted(
-            cover_graph.keys(),
-            key=lambda x: len(cover_graph[x]),
-        )
-        dim_refs = _DimRefsEphemeral.reflexive(dims_to_traverse)
-
-        resolved_coords = {}
-        for dim in dims_to_traverse:
-            check_cover = tuple(
-                (dim_refs.resolve(dim), shared)
-                for (dim, shared) in cover_graph[dim]
-            )
-            if not check_cover:
-                resolved_coords[dim] = var_coords[dim]
-            else:
-                (
-                    merge,
-                    full_cover_target,
-                    cover_target,
-                ) = State.resolve_cover_target(
-                    check_cover,
-                    coords=resolved_coords,
-                    fallback_coords=var_coords,
-                )
-                cover = var_coords[dim]
-                cover = State.resolve_cover(
-                    cover_target,
-                    cover,
-                    handler=resolved_incomplete_state_handler,
-                    merge=merge,
-                    dim_name=dim,
-                    dim_refs=dim_refs,
-                    coords=resolved_coords,
-                    full_cover_target=full_cover_target,
-                )
-                resolved_coords[dim] = cover
-        return resolved_coords
-
     def list_coords(
         self,
         map_spec: DimSpec | None = None,
         map_config: MapConfig = MapConfig(),
     ) -> tuple[tuple[str, ...], Iterator[tuple[Any, ...]]]:
-        var_coords = {}
+        """Iterate the coordinate space spanned by ``map_spec``.
+
+        Returns ``(state_dims, coords_iter)`` where ``state_dims`` is
+        the ordered tuple of state-dimension names referenced by the
+        spec (or by ``self.available_dims`` when ``map_spec`` is
+        ``None``) and ``coords_iter`` yields one coordinate tuple per
+        iteration point. Iteration semantics are determined by
+        ``map_config.weave_type`` (within a map dim) and by the
+        natural outer join across map dims plus the
+        ``resolved_incomplete_state_handler`` policy (between map
+        dims).
+        """
+        avail_dims = self.available_dims
         avail_levels = self.available_levels
+
         if map_spec is None:
-            map_dims = self.available_dims.keys()
-            input_dims = self.available_dims
+            map_dim_names: Sequence[str] = tuple(avail_dims.keys())
+            input_dims: Mapping[str, Sequence[str]] = avail_dims
         else:
-            map_dims = map_spec.output_dims.keys()
+            map_dim_names = tuple(map_spec.output_dims.keys())
             input_dims = map_spec.input_dims
-        all_dims_ordered = {}
-        for map_dim in map_dims:
-            state_dims_and_levels = tuple(
-                (self.values[e].dims, self.values[e].coords)
-                if isinstance(self.values.get(e), Batch)
-                else (e, avail_levels[e])
-                for e in input_dims.get(map_dim, (map_dim,))
+
+        relations: list[TaggedRelation] = []
+        all_dims_ordered: dict[str, None] = {}
+        for map_dim in map_dim_names:
+            sources = input_dims.get(map_dim, (map_dim,))
+            rel = self._per_map_dim_relation(
+                sources=sources,
+                avail_levels=avail_levels,
+                weave_type=map_config.weave_type,
             )
-            state_dims, state_levels = zip(*state_dims_and_levels)
-            flatten = State.flatten_structure(state_dims)
-            all_dims_ordered.update({
-                e: None for e in flatten(state_dims)
-            })
-            var_coords = {
-                **var_coords,
-                **{
-                    map_dim: (
-                        flatten(state_dims),
-                        [
-                            flatten(e)
-                            for e in State.weave(
-                                map_config.weave_type,
-                                *state_levels,
-                            )
-                        ],
-                    )
-                }
-            }
-        var_coords = State.resolve_duplicate_dims(
-            var_coords,
+            cols, _ = rel
+            for col in cols:
+                all_dims_ordered.setdefault(col, None)
+            relations.append(rel)
+
+        if not relations:
+            return (), iter([()])
+
+        if len(relations) == 1:
+            joined = relations[0]
+        else:
+            joined = join_batch_relations(relations)
+        cols, rows = apply_incomplete_handler(
             map_config.resolved_incomplete_state_handler,
+            joined,
         )
-        # Note: We filter out dimensions that we merged.
-        dims, coords = list(zip(*[
-            var_coords[d]
-            for d in map_dims
-            if d in var_coords
-        ]))
-        dims = sum(dims, ())
-        coords = State.value_outer_iter(coords)
-        return (
-            tuple(all_dims_ordered.keys()),
-            State.select_dims(all_dims_ordered.keys(), dims, coords),
-        )
+
+        final_dims = tuple(d for d in all_dims_ordered if d in cols)
+        if final_dims == cols:
+            final_rows: Sequence[tuple[Any, ...]] = rows
+        else:
+            idx = [cols.index(d) for d in final_dims]
+            final_rows = [tuple(row[i] for i in idx) for row in rows]
+        return final_dims, iter(final_rows)
+
+    def _per_map_dim_relation(
+        self,
+        sources: Sequence[str],
+        avail_levels: Mapping[str, tuple[Any, ...]],
+        weave_type: WeaveType,
+    ) -> TaggedRelation:
+        """Build the tagged relation contributed by one map dim.
+
+        Each ``source`` (an instruction-side parameter name) is a key
+        in ``self.values``. If its value is a ``Batch``, that batch's
+        dims/coords are taken verbatim. Otherwise it is treated as a
+        scalar list and lifted into a one-column relation. The
+        per-source relations are then woven (parallel zip) per
+        ``weave_type`` and concatenated column-wise. All emitted rows
+        are tagged ``complete=True``; "completeness" only enters when
+        relations from different map dims are joined.
+        """
+        per_source: list[Relation] = []
+        for src in sources:
+            value = self.values.get(src)
+            if isinstance(value, Batch):
+                per_source.append(
+                    (value.dims, list(value.coords))
+                )
+            else:
+                per_source.append(
+                    ((src,), [(lvl,) for lvl in avail_levels[src]])
+                )
+
+        cols = sum((c for c, _ in per_source), ())
+        rows_per_source = [r for _, r in per_source]
+        woven = State.weave(weave_type, *rows_per_source)
+        out_rows: list[TaggedRow] = [
+            (True, sum(combo, ())) for combo in woven
+        ]
+        return cols, out_rows
 
     def cursor(
         self,
@@ -1294,17 +1099,40 @@ class Batch:
                 rcoord = {k: coord[k] for k in rdims}
                 yield rcoord, val
 
-    def slice(self, **query) -> Iterator[Any] | Any | None:
-        try:
-            coords, values = zip(*self.query(**query))
-        except ValueError:
-            # TODO: Probably we should have a dedicated handler class for
-            #       this, since returning empty iterator could be unsafe in
-            #       some cases
-            return []
-        if len(coords) == 1:
-            return values[0]
-        return values
+    def slice(self, **query: Any) -> 'Batch | Any | None':
+        """Project the batch by fixing some dim coordinates.
+
+        - Fully-indexed query (every dim of this batch appears in
+          ``query``) and at least one match: returns the scalar
+          value.
+        - Fully-indexed query with no match: returns ``None``.
+        - Partial query: returns a new ``Batch`` with the residual
+          dims as its own dims (possibly empty if no rows matched).
+
+        Query keys not in ``self.dims`` are ignored — this lets
+        callers pass a coord-mapping spanning more dims than this
+        batch carries (e.g., from a wrapping ``State.cursor``).
+        """
+        relevant = {k: v for k, v in query.items() if k in self.dims}
+        residual_dims = tuple(
+            d for d in self.dims if d not in relevant
+        )
+        matched = list(self.query(**relevant))
+        if not residual_dims:
+            if not matched:
+                return None
+            return matched[0][1]
+        if not matched:
+            return Batch(
+                dims=residual_dims, coords=[], values=[],
+            )
+        coords = [
+            tuple(rc[d] for d in residual_dims) for rc, _ in matched
+        ]
+        values = [val for _, val in matched]
+        return Batch(
+            dims=residual_dims, coords=coords, values=values,
+        )
 
     def __contains__(self, key: tuple[Any, ...]) -> bool:
         return key in self.coords
@@ -1559,12 +1387,95 @@ class Instruction:
     def composition_parameter_order(self) -> CompositionParameterOrder:
         return self.argspec.composition_parameter_order
 
-    def _run_no_update(self, state: State) -> tuple[State, Mapping[str, Any]]:
-        """Called by Map"""
+    def _run_no_update(
+        self, state: State,
+    ) -> tuple[State, Mapping[str, Any]]:
+        """Run on ``state`` and return ``(post_consume_state, out)``.
+
+        If any read parameter resolves to a ``Batch`` whose dims
+        aren't declared by this instruction's ``dim_spec.inputs``,
+        auto-broadcast: iterate the union of those residual dims,
+        slice the batch params per-coord, call the primitive once
+        per coord, and assemble a ``Batch`` per output key. This
+        is what lets a scalar-shaped instruction sit downstream of
+        a ``Map`` whose iteration dims it doesn't itself declare.
+        """
         material = state.prepare_instruction_material(self)
+        residuals = self._residual_batch_dims(material)
+        if not residuals:
+            state = state.consume(self.consumes)
+            return state, self(**material)
+        return self._auto_broadcast(state, material, residuals)
+
+    def _residual_batch_dims(
+        self, material: Mapping[str, Any],
+    ) -> dict[str, tuple[str, ...]]:
+        declared = self.dim_spec.inputs.dims
+
+        def _decl_set(name: str) -> set[str]:
+            v = declared.get(name, ())
+            if isinstance(v, str):
+                return {v} if v else set()
+            return set(v)
+
+        residuals: dict[str, tuple[str, ...]] = {}
+        for name, value in material.items():
+            if not isinstance(value, Batch):
+                continue
+            decl = _decl_set(name)
+            res = tuple(d for d in value.dims if d not in decl)
+            if res:
+                residuals[name] = res
+        return residuals
+
+    def _auto_broadcast(
+        self,
+        state: State,
+        material: Mapping[str, Any],
+        residuals: Mapping[str, tuple[str, ...]],
+    ) -> tuple[State, Mapping[str, Any]]:
+        relations: list[TaggedRelation] = []
+        for name in residuals:
+            batch = material[name]
+            relations.append(
+                (batch.dims, [(True, c) for c in batch.coords])
+            )
+        joined = (
+            relations[0]
+            if len(relations) == 1
+            else join_batch_relations(relations)
+        )
+        cols, rows = apply_incomplete_handler(
+            ResolvedIncompleteStateHandler.SKIP, joined,
+        )
+        out_per_key: dict[str, dict[tuple[Any, ...], Any]] = {
+            k: {} for k in self.signature.output_schema
+        }
+        for row in rows:
+            coord_map = dict(zip(cols, row))
+            sliced: dict[str, Any] = {}
+            for name, value in material.items():
+                if isinstance(value, Batch):
+                    slice_q = {
+                        d: coord_map[d] for d in value.dims
+                    }
+                    sliced[name] = value.slice(**slice_q)
+                else:
+                    sliced[name] = value
+            out = self(**sliced)
+            coord_tuple = tuple(coord_map[d] for d in cols)
+            for k, v in out.items():
+                out_per_key[k][coord_tuple] = v
+        update = {
+            k: Batch(
+                dims=cols,
+                coords=list(out_per_key[k].keys()),
+                values=list(out_per_key[k].values()),
+            )
+            for k in out_per_key
+        }
         state = state.consume(self.consumes)
-        out = self(**material)
-        return state, out
+        return state, update
 
     def run(self, state: State) -> State:
         state, out = self._run_no_update(state)
@@ -1578,7 +1489,50 @@ class Instruction:
 
     def __call__(self, **params) -> Mapping[str, Any]:
         params = self.argspec.bind_inputs(params)
-        return self.argspec.bind_outputs(self.prim(**params))
+        out = self.argspec.bind_outputs(self.prim(**params))
+        return self._wrap_fresh_dims(out)
+
+    def _wrap_fresh_dims(
+        self, out: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Wrap list/tuple outputs declared on a fresh dim.
+
+        If ``self.dim_spec.outputs[k]`` declares a dim that is not
+        present in the inputs (``fresh_output_dims``), the
+        primitive's contract is to return a flat sequence whose
+        elements correspond to the fresh dim's coordinates. This
+        method auto-wraps such sequences into a ``Batch``. Already-
+        wrapped Batches are returned untouched. Outputs whose
+        declared dims contain *no* fresh component are also passed
+        through.
+        """
+        fresh = self.dim_spec.fresh_output_dims
+        if not fresh:
+            return out
+        output_dim_map = self.dim_spec.outputs.dims
+        wrapped: dict[str, Any] = {}
+        for k, v in out.items():
+            decl = output_dim_map.get(k, ())
+            decl_t: tuple[str, ...] = (
+                (decl,) if isinstance(decl, str) and decl
+                else tuple(decl) if isinstance(decl, tuple)
+                else ()
+            )
+            has_fresh = any(d in fresh for d in decl_t)
+            if (
+                has_fresh
+                and not isinstance(v, Batch)
+                and isinstance(v, (list, tuple))
+                and len(decl_t) == 1
+            ):
+                wrapped[k] = Batch(
+                    dims=decl_t,
+                    coords=[(i,) for i in range(len(v))],
+                    values=list(v),
+                )
+            else:
+                wrapped[k] = v
+        return wrapped
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1612,29 +1566,33 @@ class Map:
 
         return _map
 
-    @property
-    def signature(self) -> PrimitiveSignature:
-        return self.instruction.signature
+    @cached_property
+    def _raw_signature(self) -> PrimitiveSignature:
+        return _raw_signature_of(self.instruction)
 
-    @property
-    def dim_spec(self) -> DimSpec:
-        # The Map's own spec defines the External dimensions.
-        # The Instruction's spec defines the Internal dimensions.
-        # We need to merge them.
-        # For Inputs:
-        #   If Map iterates 'k' over dim 'd', and Instruction expects 'k' to have dim 'internal',
-        #   result is 'k' : ('d', 'internal').
-        return compose_dims(
-            self.spec,
-            self.instruction.dim_spec,
-            consumed=set(), # Map doesn't consume in the flow sense between spec and inner
-            # Actually, this isn't strictly sequential composition. It's structural embedding.
-            # But mathematically, if we view Map as Pre-Process -> Inner -> Post-Process,
-            # it works similarly.
-            # However, simpler logic: Union of requirements.
-            # dim_spec.inputs = join(self.spec.inputs, inner.inputs)
+    @cached_property
+    def signature(self) -> PrimitiveSignature:
+        return _annotate_with_dim_spec(
+            self._raw_signature, self.dim_spec,
         )
 
+    @property
+    def __signature__(self) -> inspect.Signature:
+        return self.signature.signature
+
+    @property
+    def __dim_spec__(self) -> DimSpec:
+        return self.dim_spec
+
+    @cached_property
+    def dim_spec(self) -> DimSpec:
+        """Structural embedding of the inner instruction's spec.
+
+        ``Map`` is *not* sequential composition — its own spec is
+        the outer iteration, and the inner instruction runs once
+        per outer coordinate. Use ``embed_dims`` to combine.
+        """
+        return embed_dims(self.spec, self.instruction.dim_spec)
 
     @property
     def consumes(self) -> set[str]:
@@ -1649,26 +1607,68 @@ class Map:
         return dataclasses.replace(self, cfg=cfg)
 
     def run(self, state: State) -> State:
-        batched_results = {var: {} for var in self.signature.output_schema}
+        """Iterate ``self.spec`` over ``state``; collect a Batch.
+
+        For each outer coordinate, dispatches the inner instruction
+        on the sliced state. If the inner returns a scalar, the
+        outer coordinate alone keys the result. If the inner returns
+        a ``Batch`` (because the inner is itself a Map, or because
+        ``Instruction._run_no_update`` auto-broadcast over residual
+        Batch inputs), the inner's coord-value pairs are flattened
+        into the outer accumulator with combined coordinates.
+        Output Batch ``dims`` are state-side parameter names: the
+        outer's spanning params (resolved via ``DimSpec`` from the
+        output's declared dim names) plus any residual dims carried
+        by the inner output.
+        """
+
+        def _outer_dims(k: str) -> tuple[str, ...]:
+            if k not in self.spec.outputs.dims:
+                return ()
+            return self.spec.infer_spanning_params(k)
+
+        out_per_key: dict[str, dict[tuple[Any, ...], Any]] = {
+            k: {} for k in self.signature.output_schema
+        }
+        out_dim_per_key: dict[str, tuple[str, ...]] = {}
         for coords_mapping, slc in state.cursor(
             map_spec=self.spec,
             map_config=self.cfg,
         ):
             _, out = self.instruction._run_no_update(slc)
             for k, v in out.items():
-                var_coords = {
-                    e: coords_mapping[e]
-                    for e in self.spec.infer_spanning_params(k)
-                }
-                batched_results[k][tuple(var_coords.values())] = v
+                outer = _outer_dims(k)
+                if isinstance(v, Batch):
+                    extra = tuple(
+                        d for d in v.dims if d not in outer
+                    )
+                    full = outer + extra
+                    out_dim_per_key.setdefault(k, full)
+                    for inner_coord, inner_val in zip(
+                        v.coords, v.values
+                    ):
+                        inner_map = dict(zip(v.dims, inner_coord))
+                        full_coord = tuple(
+                            coords_mapping[d]
+                            if d in coords_mapping
+                            else inner_map[d]
+                            for d in full
+                        )
+                        out_per_key[k][full_coord] = inner_val
+                else:
+                    out_dim_per_key.setdefault(k, outer)
+                    full_coord = tuple(
+                        coords_mapping[d] for d in outer
+                    )
+                    out_per_key[k][full_coord] = v
         state = state.consume(self.instruction.consumes)
         update = {
             k: Batch(
-                dims=self.spec.infer_spanning_params(k),
-                coords=list(batched_results[k].keys()),
-                values=list(batched_results[k].values()),
+                dims=out_dim_per_key.get(k, _outer_dims(k)),
+                coords=list(out_per_key[k].keys()),
+                values=list(out_per_key[k].values()),
             )
-            for k in batched_results
+            for k in out_per_key
         }
         state = state.update(
             update,
@@ -1717,32 +1717,220 @@ def compose_signature(
     )
 
 
+def compose_dims(
+    lhs: DimSpec,
+    rhs: DimSpec,
+    consumed: Collection[str],
+    order: CompositionParameterOrder = (
+        CompositionParameterOrder.LEFT_FIRST
+    ),
+) -> DimSpec:
+    """Sequentially compose two dimension specs.
+
+    Models ``rhs`` running after ``lhs``: ``rhs`` inputs satisfied
+    by ``lhs`` outputs disappear from the composed input set. Shared
+    input keys must agree by *set* of dim names (order is
+    presentational); mismatched names raise.
+    """
+    lhs_provides = lhs.outputs.dims
+    rhs_requires = rhs.inputs.dims
+
+    shared_keys = set(lhs_provides).intersection(rhs_requires)
+    for key in shared_keys:
+        lp = lhs_provides[key]
+        rr = rhs_requires[key]
+        lp_set = {lp} if isinstance(lp, str) else set(lp)
+        rr_set = {rr} if isinstance(rr, str) else set(rr)
+        if lp_set != rr_set:
+            raise ValueError(
+                f"Dimension mismatch for '{key}': "
+                f'Left provides {lp}, Right requires {rr}'
+            )
+
+    new_inputs = {**lhs.inputs.dims}
+    for k, v in rhs_requires.items():
+        if k in lhs_provides:
+            continue
+        if k in new_inputs:
+            d1 = new_inputs[k]
+            d2 = v
+            t1 = (d1,) if isinstance(d1, str) else d1
+            t2 = (d2,) if isinstance(d2, str) else d2
+            merged = list(t1)
+            for dim in t2:
+                if dim not in merged:
+                    merged.append(dim)
+            new_inputs[k] = (
+                merged[0] if len(merged) == 1 else tuple(merged)
+            )
+        else:
+            new_inputs[k] = v
+
+    new_outputs = {
+        k: v
+        for k, v in lhs.outputs.dims.items()
+        if k not in consumed
+    }
+    new_outputs.update(rhs.outputs.dims)
+
+    return DimSpec(
+        inputs=NamedDimensions(new_inputs),
+        outputs=NamedDimensions(new_outputs),
+    )
+
+
+def _raw_signature_of(inst: 'InstructionProtocol') -> PrimitiveSignature:
+    """Return the un-annotated signature for composition.
+
+    ``Map`` and ``Conveyance`` expose a public ``signature`` whose
+    dim-bearing parameters are wrapped in ``Sequence[T]``. When
+    composing those signatures we need the *underlying* form, so we
+    don't double-wrap. Plain ``Instruction``/``Primitive`` don't
+    annotate, so their ``signature`` is already raw.
+    """
+    raw = getattr(inst, '_raw_signature', None)
+    if raw is not None:
+        return raw
+    return inst.signature
+
+
+def _annotate_with_dim_spec(
+    sig: PrimitiveSignature, dim_spec: DimSpec,
+) -> PrimitiveSignature:
+    """Wrap dim-bearing parameter annotations with ``Sequence[T]``.
+
+    For each parameter ``p`` whose ``dim_spec.inputs[p]`` is a
+    non-empty dim tuple, replace its annotation with
+    ``Sequence[T]`` (preserving the underlying type ``T``). Output
+    schema and return annotation are left unchanged. Used by
+    ``Map.signature`` and ``Conveyance.signature`` to advertise
+    iterability to callers and IDE tooling.
+    """
+    decl = dim_spec.inputs.dims
+    new_params: list[inspect.Parameter] = []
+    changed = False
+    for name, param in sig.parameters.items():
+        d = decl.get(name, ())
+        d_t: tuple[str, ...] = (
+            (d,) if isinstance(d, str) and d
+            else tuple(d) if isinstance(d, tuple)
+            else ()
+        )
+        if not d_t:
+            new_params.append(param)
+            continue
+        annot = param.annotation
+        if annot is inspect.Parameter.empty:
+            new_annot: Any = Sequence
+        else:
+            new_annot = Sequence[annot]
+        new_params.append(param.replace(annotation=new_annot))
+        changed = True
+    if not changed:
+        return sig
+    return PrimitiveSignature(
+        signature=inspect.Signature(
+            parameters=new_params,
+            return_annotation=sig.signature.return_annotation,
+        ),
+        output_schema=sig.output_schema,
+    )
+
+
+def embed_dims(outer: DimSpec, inner: DimSpec) -> DimSpec:
+    """Structurally embed ``inner`` inside ``outer``.
+
+    Used by ``Map``: ``inner`` runs once per outer coordinate. The
+    resulting input/output dim tuples concatenate the outer's dims
+    in front of the inner's, with order preserved and duplicates
+    removed (delegation: a dim shared between outer and inner
+    appears once and the runtime hands the residual ``Batch`` to
+    the inner). Keys present on only one side pass through verbatim.
+    """
+
+    def _as_tuple(v: str | tuple[str, ...]) -> tuple[str, ...]:
+        if isinstance(v, str):
+            return (v,) if v else ()
+        return tuple(v)
+
+    def _merge(
+        outer_v: str | tuple[str, ...] | None,
+        inner_v: str | tuple[str, ...] | None,
+    ) -> str | tuple[str, ...]:
+        outer_t = _as_tuple(outer_v) if outer_v is not None else ()
+        inner_t = _as_tuple(inner_v) if inner_v is not None else ()
+        merged: list[str] = list(outer_t)
+        for d in inner_t:
+            if d not in merged:
+                merged.append(d)
+        if not merged:
+            return ()
+        if len(merged) == 1:
+            return merged[0]
+        return tuple(merged)
+
+    def _merge_keys(
+        outer_map: Mapping[str, str | tuple[str, ...]],
+        inner_map: Mapping[str, str | tuple[str, ...]],
+    ) -> dict[str, str | tuple[str, ...]]:
+        ordered_keys: dict[str, None] = {}
+        for k in outer_map:
+            ordered_keys.setdefault(k, None)
+        for k in inner_map:
+            ordered_keys.setdefault(k, None)
+        return {
+            k: _merge(outer_map.get(k), inner_map.get(k))
+            for k in ordered_keys
+        }
+
+    new_inputs = _merge_keys(outer.inputs.dims, inner.inputs.dims)
+    new_outputs = _merge_keys(outer.outputs.dims, inner.outputs.dims)
+
+    return DimSpec(
+        inputs=NamedDimensions(new_inputs),
+        outputs=NamedDimensions(new_outputs),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class Conveyance:
     instructions: list[InstructionProtocol]
     returns: Sequence[str] | None = None
 
+    @property
+    def __signature__(self) -> inspect.Signature:
+        return self.signature.signature
+
+    @property
+    def __dim_spec__(self) -> DimSpec:
+        return self.dim_spec
+
     @cached_property
-    def signature(self) -> PrimitiveSignature:
-        signature = self.instructions[0].signature
+    def _raw_signature(self) -> PrimitiveSignature:
+        sig = _raw_signature_of(self.instructions[0])
         for instruction in self.instructions[1:]:
-            signature = compose_signature(
-                lhs=signature,
-                rhs=instruction.signature,
+            sig = compose_signature(
+                lhs=sig,
+                rhs=_raw_signature_of(instruction),
                 consumed=instruction.consumes,
                 order=instruction.composition_parameter_order,
             )
         if self.returns is not None:
             output_schema = {
                 k: v
-                for k, v in signature.output_schema.items()
+                for k, v in sig.output_schema.items()
                 if k in self.returns
             }
-            signature = dataclasses.replace(
-                signature,
-                output_schema=output_schema,
+            sig = dataclasses.replace(
+                sig, output_schema=output_schema,
             )
-        return signature
+        return sig
+
+    @cached_property
+    def signature(self) -> PrimitiveSignature:
+        return _annotate_with_dim_spec(
+            self._raw_signature, self.dim_spec,
+        )
 
     @cached_property
     def dim_spec(self) -> DimSpec:
@@ -1780,6 +1968,27 @@ class Conveyance:
     @property
     def output_schema(self) -> Mapping[str, Any]:
         return self.signature.output_schema
+
+    @cached_property
+    def consumes(self) -> FrozenSet[str]:
+        """Union of all sub-instructions' consumed keys.
+
+        Used by a wrapping ``Map`` to drop the intermediate state
+        keys that this conveyance pulled out of state during a
+        single iteration.
+        """
+        consumed: set[str] = set()
+        for inst in self.instructions:
+            consumed.update(inst.consumes)
+        return frozenset(consumed)
+
+    @property
+    def composition_parameter_order(
+        self,
+    ) -> CompositionParameterOrder:
+        if not self.instructions:
+            return CompositionParameterOrder.LEFT_FIRST
+        return self.instructions[0].composition_parameter_order
 
     def run(self, state: State) -> State:
         for instruction in self.instructions:

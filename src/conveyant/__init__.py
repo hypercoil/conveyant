@@ -29,6 +29,7 @@ from .core import (
     WeaveType,
     compose_dims,
     compose_signature,
+    embed_dims,
 )
 
 __all__ = [
@@ -61,4 +62,5 @@ __all__ = [
     'WeaveType',
     'compose_dims',
     'compose_signature',
+    'embed_dims',
 ]
