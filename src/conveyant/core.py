@@ -79,6 +79,18 @@ class FallbackToDefault:
     pass
 
 
+class ImplicitBroadcastWarning(UserWarning):
+    """Emitted when ``Instruction._auto_broadcast`` fires.
+
+    Auto-broadcast is correct but invisible to the orchestration
+    engine: the dim-dependency analysis described in
+    ``DESIGN_LIFT_OUT.md`` cannot reason about a broadcast it didn't
+    see declared. Wrapping the instruction in an explicit
+    ``Map.over(*dims)`` recovers the introspection and lets the
+    engine deduplicate work across coordinate iterations.
+    """
+
+
 @dataclasses.dataclass(frozen=True)
 class PrimitiveConfig:
     unused_parameter_handler: UnusedParameterHandler = (
@@ -677,6 +689,7 @@ class Primitive:
 Relation = tuple[tuple[str, ...], list[tuple[Any, ...]]]
 TaggedRow = tuple[bool, tuple[Any, ...]]
 TaggedRelation = tuple[tuple[str, ...], list[TaggedRow]]
+LazyRelation = tuple[tuple[str, ...], Iterator[tuple[Any, ...]]]
 
 
 def natural_outer_join(
@@ -761,18 +774,40 @@ def join_batch_relations(
 def apply_incomplete_handler(
     handler: ResolvedIncompleteStateHandler,
     relation: TaggedRelation,
-) -> Relation:
-    """Apply policy to incomplete rows, returning a plain relation.
+) -> LazyRelation:
+    """Apply policy to incomplete rows, yielding plain rows.
 
-    - ``RAISE``: raises ``IncompleteStateError`` if any row was
-      tagged ``complete=False``.
+    - ``RAISE``: raises ``IncompleteStateError`` eagerly if any row
+      was tagged ``complete=False``. Otherwise yields rows lazily.
     - ``SKIP``: drops incomplete rows.
     - ``TRY_DEFAULT``: keeps all rows; ``IncompleteStateSentinel``
       values are replaced by ``FallbackToDefault``.
+
+    Returns ``(cols, rows_iter)``: a lazy single-pass iterator over
+    plain coord tuples. Callers that need to materialise should wrap
+    in ``list(...)``.
     """
     cols, tagged_rows = relation
+
+    def _iter_skip() -> Iterator[tuple[Any, ...]]:
+        for complete, row in tagged_rows:
+            if complete:
+                yield row
+
+    def _iter_default() -> Iterator[tuple[Any, ...]]:
+        for _, row in tagged_rows:
+            yield tuple(
+                FallbackToDefault
+                if isinstance(v, IncompleteStateSentinel)
+                else v
+                for v in row
+            )
+
     match handler:
         case ResolvedIncompleteStateHandler.RAISE:
+            # Validate eagerly so callers see incompleteness at the
+            # call site, not at iteration time. The iterator that
+            # follows is lazy.
             for complete, _ in tagged_rows:
                 if not complete:
                     raise IncompleteStateError(
@@ -780,21 +815,11 @@ def apply_incomplete_handler(
                         'iteration coordinates have no support in '
                         'the relevant batches.'
                     )
-            return cols, [row for _, row in tagged_rows]
+            return cols, (row for _, row in tagged_rows)
         case ResolvedIncompleteStateHandler.SKIP:
-            return cols, [
-                row for complete, row in tagged_rows if complete
-            ]
+            return cols, _iter_skip()
         case ResolvedIncompleteStateHandler.TRY_DEFAULT:
-            return cols, [
-                tuple(
-                    FallbackToDefault
-                    if isinstance(v, IncompleteStateSentinel)
-                    else v
-                    for v in row
-                )
-                for _, row in tagged_rows
-            ]
+            return cols, _iter_default()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -968,18 +993,21 @@ class State:
             joined = relations[0]
         else:
             joined = join_batch_relations(relations)
-        cols, rows = apply_incomplete_handler(
+        cols, rows_iter = apply_incomplete_handler(
             map_config.resolved_incomplete_state_handler,
             joined,
         )
 
         final_dims = tuple(d for d in all_dims_ordered if d in cols)
         if final_dims == cols:
-            final_rows: Sequence[tuple[Any, ...]] = rows
-        else:
-            idx = [cols.index(d) for d in final_dims]
-            final_rows = [tuple(row[i] for i in idx) for row in rows]
-        return final_dims, iter(final_rows)
+            return final_dims, rows_iter
+        idx = [cols.index(d) for d in final_dims]
+
+        def _project() -> Iterator[tuple[Any, ...]]:
+            for row in rows_iter:
+                yield tuple(row[i] for i in idx)
+
+        return final_dims, _project()
 
     def _per_map_dim_relation(
         self,
@@ -1434,6 +1462,26 @@ class Instruction:
         material: Mapping[str, Any],
         residuals: Mapping[str, tuple[str, ...]],
     ) -> tuple[State, Mapping[str, Any]]:
+        all_residual_dims: dict[str, None] = {}
+        for dims in residuals.values():
+            for d in dims:
+                all_residual_dims.setdefault(d, None)
+        warnings.warn(
+            (
+                f"Instruction '{self.prim.name}' implicitly "
+                f'broadcast over residual Batch dim(s) '
+                f'{tuple(all_residual_dims)} carried by '
+                f'param(s) {tuple(residuals)}. The result is '
+                f'correct, but the orchestration engine cannot '
+                f'see this iteration: lift-out and other '
+                f'optimizations will not apply. Wrap this '
+                f'instruction in '
+                f'``Map.over({", ".join(repr(d) for d in all_residual_dims)})`` '
+                f'to make the iteration explicit.'
+            ),
+            ImplicitBroadcastWarning,
+            stacklevel=3,
+        )
         relations: list[TaggedRelation] = []
         for name in residuals:
             batch = material[name]
@@ -1445,13 +1493,13 @@ class Instruction:
             if len(relations) == 1
             else join_batch_relations(relations)
         )
-        cols, rows = apply_incomplete_handler(
+        cols, rows_iter = apply_incomplete_handler(
             ResolvedIncompleteStateHandler.SKIP, joined,
         )
         out_per_key: dict[str, dict[tuple[Any, ...], Any]] = {
             k: {} for k in self.signature.output_schema
         }
-        for row in rows:
+        for row in rows_iter:
             coord_map = dict(zip(cols, row))
             sliced: dict[str, Any] = {}
             for name, value in material.items():

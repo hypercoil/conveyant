@@ -1,5 +1,6 @@
 
 import pytest
+import warnings
 import inspect
 from itertools import product
 from typing import Any, Dict, Optional
@@ -27,6 +28,7 @@ from conveyant.core import (
     VariadicKWHandler,
     FallbackToDefault,
     IncompleteStateError,
+    ImplicitBroadcastWarning,
 )
 
 def adder(a: int, b: int) -> int:
@@ -770,7 +772,13 @@ def test_multiverse():
 
     for idx in (1, 2, 3, 4):
         top, call_count = _build_case(idx)
-        result = top(in_a=a, in_b=b, in_c=c)
+        # Cases 2/3 broadcast i2 implicitly over (in_a, in_b);
+        # that emits ``ImplicitBroadcastWarning`` by design (see
+        # test_implicit_broadcast_warns). Silence here — the
+        # message is asserted in its dedicated test.
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', ImplicitBroadcastWarning)
+            result = top(in_a=a, in_b=b, in_c=c)
         observed = result['sum_2'].map['in_a', 'in_b', 'in_c']
         assert observed == final_result, (
             f'case {idx} produced wrong result'
@@ -779,6 +787,35 @@ def test_multiverse():
             # Case 1 is already the optimal decomposition; the
             # other three need lift-out to match (deferred).
             assert call_count['count'] == optimal_call_count
+
+
+def test_implicit_broadcast_warns():
+    """Auto-broadcast emits ``ImplicitBroadcastWarning``.
+
+    The user is meant to wrap the instruction in an explicit
+    ``Map.over(...)`` so the orchestration engine can apply
+    lift-out and other optimizations. The warning names the
+    residual dim and suggests the wrap.
+    """
+    p_sum = Primitive(adder, output_spec=('sum_1',))
+    i_sum = p_sum.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m_sum = Map.over('in_a', 'in_b')(i_sum)
+    p_dbl = Primitive(adder, output_spec=('sum_2',))
+    i_dbl = p_dbl.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    c = Conveyance([m_sum, i_dbl], returns=('sum_2',))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        c(in_a=[0, 1], in_b=[10, 20], in_c=100)
+
+    broadcast_warnings = [
+        w for w in caught
+        if issubclass(w.category, ImplicitBroadcastWarning)
+    ]
+    assert len(broadcast_warnings) >= 1
+    msg = str(broadcast_warnings[0].message)
+    assert 'in_a' in msg and 'in_b' in msg
+    assert 'Map.over' in msg
 
 
 def test_embed_dims_basic():
