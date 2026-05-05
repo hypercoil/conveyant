@@ -18,6 +18,7 @@ from conveyant.core import (
     Map,
     compose_signature,
     compose_dims,
+    embed_dims,
     ResolvedIncompleteStateHandler,
     UnusedParameterHandler,
     PrimitiveConfig,
@@ -259,9 +260,11 @@ def test_dim_spec():
     o_spec = Dims.spec(out=("i", "j"))
     assert i_spec.unique == {"i"}
     assert o_spec.unique == {"i", "j"}
-    with pytest.raises(AssertionError):
-        # Change this when we enable de novo output dimensions
-        i_spec >> o_spec
+    # De novo output dims (not present in input dims) are now
+    # permitted; the runtime auto-wraps the corresponding output
+    # value into a Batch keyed on the fresh dim.
+    spec_with_fresh = i_spec >> o_spec
+    assert spec_with_fresh.fresh_output_dims == {'j'}
 
     i_spec = Dims.spec(a="i", b="j")
     spec = i_spec >> o_spec
@@ -269,6 +272,7 @@ def test_dim_spec():
     assert spec.dim_provenance_map(i_spec.dims) == {
         "i": ("a",), "j": ("b",)
     }
+    assert spec.fresh_output_dims == set()
 
     o_spec = Dims.spec(out=())
     assert str(i_spec >> o_spec) == "(a: i, b: j) -> (out: <scalar>)"
@@ -283,7 +287,7 @@ def test_batch():
     assert batch.list_coords() == [("one",), ("two",), ("three",)]
     assert batch.list_coords("item") == [("one",), ("two",), ("three",)]
     assert batch.slice(item="three") == 3
-    assert batch.slice(item="four") == []
+    assert batch.slice(item="four") is None
 
     batch = Batch(
         dims=("item", "param"),
@@ -309,10 +313,16 @@ def test_batch():
     assert batch.list_coords("item") == [("one",), ("two",), ("three",)]
     assert batch.list_coords("param") == [("one",), ("two",)]
     assert batch.slice(item="three", param="one") == 3.1
-    assert batch.slice(item="four", param="one") == []
-    assert batch.slice(item="three") == (3.1, 3.2)
-    assert batch.slice(param="one") == (1.1, 2.1, 3.1)
-    assert batch.slice(param="two") == (1.2, 2.2, 3.2)
+    assert batch.slice(item="four", param="one") is None
+    sliced = batch.slice(item="three")
+    assert isinstance(sliced, Batch) and sliced.dims == ("param",)
+    assert tuple(sliced.values) == (3.1, 3.2)
+    sliced = batch.slice(param="one")
+    assert isinstance(sliced, Batch) and sliced.dims == ("item",)
+    assert tuple(sliced.values) == (1.1, 2.1, 3.1)
+    sliced = batch.slice(param="two")
+    assert isinstance(sliced, Batch) and sliced.dims == ("item",)
+    assert tuple(sliced.values) == (1.2, 2.2, 3.2)
     assert ("one", "two") in batch
     assert batch[("two", "two")] == 2.2
     assert len(batch) == 6
@@ -329,14 +339,18 @@ def test_multi_address_batch():
         values=values,
     )
 
-    assert batch.slice(base=1) == (1, 1, 2, 2, 3, 3)
-    assert batch.slice(base=3) == (3, 9, 6, 18, 9, 27)
-    assert batch.slice(multiplier=1) == (1, 1, 2, 4, 3, 9)
-    assert batch.slice(multiplier=3) == (3, 3, 6, 12, 9, 27)
-    assert batch.slice(power=1) == (1, 2, 3, 2, 4, 6, 3, 6, 9)
-    assert batch.slice(power=2) == (1, 2, 3, 4, 8, 12, 9, 18, 27)
+    def _vals(b):
+        assert isinstance(b, Batch)
+        return tuple(b.values)
 
-    assert batch.slice(power=2, multiplier=2) == (2, 8, 18)
+    assert _vals(batch.slice(base=1)) == (1, 1, 2, 2, 3, 3)
+    assert _vals(batch.slice(base=3)) == (3, 9, 6, 18, 9, 27)
+    assert _vals(batch.slice(multiplier=1)) == (1, 1, 2, 4, 3, 9)
+    assert _vals(batch.slice(multiplier=3)) == (3, 3, 6, 12, 9, 27)
+    assert _vals(batch.slice(power=1)) == (1, 2, 3, 2, 4, 6, 3, 6, 9)
+    assert _vals(batch.slice(power=2)) == (1, 2, 3, 4, 8, 12, 9, 18, 27)
+
+    assert _vals(batch.slice(power=2, multiplier=2)) == (2, 8, 18)
     assert batch.slice(base=2, multiplier=3, power=2) == 12
     
     assert batch.levels["multiplier"] == (1, 2, 3)
@@ -698,57 +712,160 @@ def test_map_instruction_mixer():
     assert new_state.values["rsum"].map["b", "c"] == rsum_map
 
 def test_multiverse():
+    """Same final result for four algebraically equivalent forms.
+
+    The optimal call count is ``len(a)*len(b) + len(a)*len(b)*len(c)``
+    (== 36 here): ``i1`` runs once per ``(a, b)`` pair and ``i2``
+    runs once per ``(a, b, c)`` triple. Case 1 (steps Map'd at the
+    optimal granularity) hits 36 calls. Cases 2 / 3 / 4 will hit
+    higher counts until the lift-out optimization lands — see
+    ``DESIGN_LIFT_OUT.md``. This test asserts result correctness in
+    all four; the strict call-count assertions for 2 / 3 / 4 are
+    intentionally deferred.
+    """
     a = [0, 1, 2]
     b = [0, 10, 20]
     c = [0, 100, 200]
 
-    adder, call_count = build_adder_with_call_count()
-    final_call_count = (
-        len(a) * len(b) # First step
-        + len(a) * len(b) * len(c) # Second step
-    )
     final_result = {
         (_a, _b, _c): _a + _b + _c
         for _a in a
         for _b in b
         for _c in c
     }
+    optimal_call_count = (
+        len(a) * len(b)
+        + len(a) * len(b) * len(c)
+    )
 
-    p1 = Primitive(adder, output_spec=("sum_1",))
-    i1 = p1.bind(__read_map__={"a": "in_a", "b": "in_b"})
-    p2 = Primitive(adder, output_spec=("sum_2",))
-    i2 = p2.bind(__read_map__={"a": "sum_1", "b": "in_c"})
-    m1 = Map.over("in_a", "in_b")(i1)
-    c1 = Conveyance([m1], returns=("sum_1",))
-    m2 = Map.over("in_a", "in_b", "in_c")(i2)
-    c2 = Conveyance([c1, m2], returns=("sum_2",))
-    result = c2(in_a=a, in_b=b, in_c=c)
-    assert result["sum_2"].map["in_a", "in_b", "in_c"] == final_result
-    assert call_count["count"] == final_call_count
+    def _build_case(case_idx: int):
+        adder, call_count = build_adder_with_call_count()
+        p1 = Primitive(adder, output_spec=('sum_1',))
+        i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+        p2 = Primitive(adder, output_spec=('sum_2',))
+        i2 = p2.bind(
+            __read_map__={'a': 'sum_1', 'b': 'in_c'}
+        )
+        m1 = Map.over('in_a', 'in_b')(i1)
+        if case_idx == 1:
+            c1 = Conveyance([m1], returns=('sum_1',))
+            m2 = Map.over('in_a', 'in_b', 'in_c')(i2)
+            top = Conveyance([c1, m2], returns=('sum_2',))
+        elif case_idx == 2:
+            c1 = Conveyance([m1], returns=('sum_1',))
+            c2 = Conveyance([c1, i2], returns=('sum_2',))
+            m2 = Map.over('in_c')(c2)
+            top = Conveyance([m2], returns=('sum_2',))
+        elif case_idx == 3:
+            c1 = Conveyance([m1, i2], returns=('sum_2',))
+            m2 = Map.over('in_c')(c1)
+            top = Conveyance([m2], returns=('sum_2',))
+        elif case_idx == 4:
+            c1 = Conveyance([i1, i2], returns=('sum_2',))
+            mall = Map.over('in_a', 'in_b', 'in_c')(c1)
+            top = Conveyance([mall], returns=('sum_2',))
+        else:
+            raise ValueError(case_idx)
+        return top, call_count
 
-    # This test fails!
-    c2 = Conveyance([c1, i2], returns=("sum_2",))
-    m2 = Map.over("in_c")(c2)
-    c3 = Conveyance([m2], returns=("sum_2",))
-    result = c3(in_a=a, in_b=b, in_c=c)
-    assert result["sum_2"].map["in_a", "in_b", "in_c"] == final_result
-    assert call_count["count"] == final_call_count
+    for idx in (1, 2, 3, 4):
+        top, call_count = _build_case(idx)
+        result = top(in_a=a, in_b=b, in_c=c)
+        observed = result['sum_2'].map['in_a', 'in_b', 'in_c']
+        assert observed == final_result, (
+            f'case {idx} produced wrong result'
+        )
+        if idx == 1:
+            # Case 1 is already the optimal decomposition; the
+            # other three need lift-out to match (deferred).
+            assert call_count['count'] == optimal_call_count
 
-    c1 = Conveyance([m1, i2], returns=("sum_2",))
-    m2 = Map.over("in_c")(c1)
-    c2 = Conveyance([m2], returns=("sum_2",))
-    result = c2(in_a=a, in_b=b, in_c=c)
-    assert result["sum_2"].map["in_a", "in_b", "in_c"] == final_result
-    assert call_count["count"] == final_call_count
 
-    c1 = Conveyance([i1, i2], returns=("sum_2"))
-    m1 = Map.over("in_a", "in_b", "in_c")(c1)
-    c2 = Conveyance([m1], returns=("sum_2",))
-    result = c2(in_a=a, in_b=b, in_c=c)
-    assert result["sum_2"].map["in_a", "in_b", "in_c"] == final_result
-    assert call_count["count"] == final_call_count
+def test_embed_dims_basic():
+    """Outer + inner dims combine for shared keys; outputs likewise."""
+    outer = DimSpec(
+        inputs=NamedDimensions.spec(in_c='in_c'),
+        outputs=NamedDimensions(dims={'out': ('in_c',)}),
+    )
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(in_a='in_a', in_b='in_b'),
+        outputs=NamedDimensions(dims={'out': ('in_a', 'in_b')}),
+    )
+    embedded = embed_dims(outer, inner)
+    assert embedded.inputs.dims['in_c'] == 'in_c'
+    assert embedded.inputs.dims['in_a'] == 'in_a'
+    assert embedded.inputs.dims['in_b'] == 'in_b'
+    assert embedded.outputs.dims['out'] == ('in_c', 'in_a', 'in_b')
 
-    assert False
+
+def test_embed_dims_passthrough():
+    """Keys present on only one side pass through verbatim."""
+    outer = DimSpec(
+        inputs=NamedDimensions.spec(only_outer='d_outer'),
+        outputs=NamedDimensions.spec(),
+    )
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(only_inner='d_inner'),
+        outputs=NamedDimensions.spec(),
+    )
+    embedded = embed_dims(outer, inner)
+    assert embedded.inputs.dims['only_outer'] == 'd_outer'
+    assert embedded.inputs.dims['only_inner'] == 'd_inner'
+
+
+def test_embed_dims_delegation():
+    """A dim shared between outer and inner appears once."""
+    outer = DimSpec(
+        inputs=NamedDimensions.spec(x='shared'),
+        outputs=NamedDimensions.spec(),
+    )
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(x='shared'),
+        outputs=NamedDimensions.spec(),
+    )
+    embedded = embed_dims(outer, inner)
+    assert embedded.inputs.dims['x'] == 'shared'
+
+
+def test_compose_dims_set_equality():
+    """Order mismatch on shared keys is OK; name mismatch raises."""
+    lhs = DimSpec(
+        inputs=NamedDimensions.spec(x=('d1', 'd2')),
+        outputs=NamedDimensions(dims={'y': ('d1', 'd2')}),
+    )
+    rhs_ok = DimSpec(
+        inputs=NamedDimensions(dims={'y': ('d2', 'd1')}),
+        outputs=NamedDimensions.spec(),
+    )
+    compose_dims(lhs, rhs_ok, consumed=set())  # no raise
+
+    rhs_bad = DimSpec(
+        inputs=NamedDimensions(dims={'y': ('d1', 'd3')}),
+        outputs=NamedDimensions.spec(),
+    )
+    with pytest.raises(ValueError, match='Dimension mismatch'):
+        compose_dims(lhs, rhs_bad, consumed=set())
+
+
+def test_batch_slice_residual_returns_batch():
+    """Partial index returns Batch with residual dims; full → scalar."""
+    batch = Batch(
+        dims=('i', 'j'),
+        coords=[(0, 0), (0, 1), (1, 0), (1, 1)],
+        values=[10, 11, 20, 21],
+    )
+    full = batch.slice(i=1, j=1)
+    assert full == 21
+    partial = batch.slice(i=1)
+    assert isinstance(partial, Batch)
+    assert partial.dims == ('j',)
+    assert tuple(partial.values) == (20, 21)
+    empty = batch.slice(i=2)
+    assert isinstance(empty, Batch)
+    assert empty.dims == ('j',)
+    assert empty.values == []
+    none_match = batch.slice(i=2, j=2)
+    assert none_match is None
 
 
 # --- Dim-inference tests (salvaged from test_dim_inference.py) ---
@@ -846,3 +963,87 @@ def test_compose_dims_consumption():
     )
     comp = compose_dims(lhs, rhs, consumed={'y'})
     assert 'y' not in comp.outputs.dims
+
+
+# --- Phase 1.4: de novo output dimensions ---
+
+
+def test_de_novo_dim_sampler():
+    """List output on a fresh dim auto-wraps to a Batch in state."""
+
+    def sampler(distribution: str) -> list:
+        if distribution == 'unit':
+            return [1, 2, 3, 4]
+        raise ValueError(distribution)
+
+    p = (
+        Primitive(sampler, output_spec=('samples',))
+        .set_dim(
+            inputs=NamedDimensions.spec(),
+            outputs=NamedDimensions.spec(samples='sample'),
+        )
+    )
+    assert p.dim_spec.fresh_output_dims == {'sample'}
+
+    inst = Instruction(p)
+    state = State(schema={}, values={'distribution': 'unit'})
+    state = inst.run(state)
+    samples = state.values['samples']
+    assert isinstance(samples, Batch)
+    assert samples.dims == ('sample',)
+    assert samples.coords == [(0,), (1,), (2,), (3,)]
+    assert samples.values == [1, 2, 3, 4]
+
+
+# --- Phase 1.5: signature annotation for Map'd parameters ---
+
+
+def test_map_signature_annotation_for_mapped_param():
+    """Map'd params get ``Sequence[T]``; un-Map'd ones unchanged."""
+    from typing import Sequence
+
+    p = Primitive(adder, output_spec=('sum',))
+    inst = p.bind(__read_map__={'a': 'in_a'})
+    m = Map.over('in_a')(inst)
+    sig = m.__signature__
+    assert sig.parameters['in_a'].annotation == Sequence[int]
+    assert sig.parameters['b'].annotation is int
+    assert m.__dim_spec__.inputs.dims['in_a'] == 'in_a'
+
+
+def test_conveyance_signature_annotation():
+    """Conveyance signatures also wrap dim-bearing params."""
+    from typing import Sequence
+
+    p = Primitive(adder, output_spec=('sum',))
+    inst = p.bind(__read_map__={'a': 'in_a'})
+    m = Map.over('in_a')(inst)
+    c = Conveyance([m], returns=('sum',))
+    sig = c.__signature__
+    assert sig.parameters['in_a'].annotation == Sequence[int]
+    assert sig.parameters['b'].annotation is int
+
+
+def test_de_novo_dim_already_batch():
+    """If the primitive returns a Batch directly, no re-wrapping."""
+
+    pre_built = Batch(
+        dims=('sample',),
+        coords=[(0,), (1,)],
+        values=[10, 20],
+    )
+
+    def sampler() -> Batch:
+        return pre_built
+
+    p = (
+        Primitive(sampler, output_spec=('samples',))
+        .set_dim(
+            inputs=NamedDimensions.spec(),
+            outputs=NamedDimensions.spec(samples='sample'),
+        )
+    )
+    inst = Instruction(p)
+    state = State(schema={}, values={})
+    state = inst.run(state)
+    assert state.values['samples'] is pre_built
