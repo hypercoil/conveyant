@@ -1466,6 +1466,7 @@ class Instruction:
         for dims in residuals.values():
             for d in dims:
                 all_residual_dims.setdefault(d, None)
+        suggest = ', '.join(repr(d) for d in all_residual_dims)
         warnings.warn(
             (
                 f"Instruction '{self.prim.name}' implicitly "
@@ -1476,7 +1477,7 @@ class Instruction:
                 f'see this iteration: lift-out and other '
                 f'optimizations will not apply. Wrap this '
                 f'instruction in '
-                f'``Map.over({", ".join(repr(d) for d in all_residual_dims)})`` '
+                f'``Map.over({suggest})`` '
                 f'to make the iteration explicit.'
             ),
             ImplicitBroadcastWarning,
@@ -1827,6 +1828,25 @@ def compose_dims(
     )
 
 
+def _node_label(inst: 'InstructionProtocol') -> str:
+    """Human-readable label for an ``InstructionProtocol`` node.
+
+    Falls back through the structural shapes the substrate exposes:
+    ``Instruction`` carries a ``prim.name``; ``Map`` defers to its
+    inner instruction; ``Conveyance`` reports its ``name`` (or a
+    generic placeholder).
+    """
+    prim = getattr(inst, 'prim', None)
+    if prim is not None:
+        return f'Instruction({prim.name})'
+    inner = getattr(inst, 'instruction', None)
+    if inner is not None:
+        return f'Map({_node_label(inner)})'
+    if isinstance(inst, Conveyance):
+        return inst.name or '<Conveyance>'
+    return type(inst).__name__
+
+
 def _raw_signature_of(inst: 'InstructionProtocol') -> PrimitiveSignature:
     """Return the un-annotated signature for composition.
 
@@ -1944,6 +1964,7 @@ def embed_dims(outer: DimSpec, inner: DimSpec) -> DimSpec:
 class Conveyance:
     instructions: list[InstructionProtocol]
     returns: Sequence[str] | None = None
+    name: str | None = None
 
     @property
     def __signature__(self) -> inspect.Signature:
@@ -2072,3 +2093,46 @@ class Conveyance:
             if k in self.returns
         }
         return returns
+
+    def summary(self) -> str:
+        """Render the pipeline as a tabular diagnostic.
+
+        For each step, prints the index, a short label, the input
+        parameter names, the output schema keys, the dim spec, and
+        the consumed state keys. Indispensable when debugging a
+        long pipeline whose composition obscures the call graph.
+        """
+        rows: list[tuple[str, str, str, str, str, str]] = [
+            ('idx', 'step', 'reads', 'writes', 'consumes', 'dims'),
+        ]
+        for i, inst in enumerate(self.instructions):
+            sig = _raw_signature_of(inst)
+            reads = ', '.join(sig.parameters.keys()) or '-'
+            writes = ', '.join(sig.output_schema.keys()) or '-'
+            consumed = ', '.join(sorted(inst.consumes)) or '-'
+            dims = repr(inst.dim_spec)
+            rows.append((
+                str(i),
+                _node_label(inst),
+                reads,
+                writes,
+                consumed,
+                dims,
+            ))
+        widths = [
+            max(len(r[c]) for r in rows) for c in range(len(rows[0]))
+        ]
+        header = self.name or '<Conveyance>'
+        if self.returns is not None:
+            header = f'{header} -> ({", ".join(self.returns)})'
+        sep = '  '
+        lines: list[str] = [header]
+        for i, row in enumerate(rows):
+            lines.append(
+                sep.join(c.ljust(w) for c, w in zip(row, widths))
+            )
+            if i == 0:
+                lines.append(
+                    sep.join('-' * w for w in widths)
+                )
+        return '\n'.join(lines)

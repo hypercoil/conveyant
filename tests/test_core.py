@@ -1084,3 +1084,57 @@ def test_de_novo_dim_already_batch():
     state = State(schema={}, values={})
     state = inst.run(state)
     assert state.values['samples'] is pre_built
+
+
+# --- Phase 2.5: diagnostic surface polish ---
+
+
+def test_list_coords_returns_iterator():
+    """``list_coords`` returns a single-pass iterator, not a list."""
+    state = State(
+        schema={'x': int},
+        values={'x': [1, 2, 3]},
+    )
+    spec = Dims.spec(x='d') >> Dims.spec(out='d')
+    _, coords = state.list_coords(map_spec=spec)
+    # Must be iterator-shaped (consumes once).
+    assert iter(coords) is coords
+    materialized = list(coords)
+    assert set(materialized) == {(1,), (2,), (3,)}
+    # After exhaustion, the same iterator must be empty.
+    assert list(coords) == []
+
+
+def test_conveyance_summary_renders_table():
+    """``Conveyance.summary()`` lists each step with key columns."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    c = Conveyance([i1, i2], returns=('doubled',), name='pipe')
+    rendered = c.summary()
+    assert 'pipe' in rendered
+    assert '-> (doubled)' in rendered
+    # Header columns present.
+    for col in ('idx', 'step', 'reads', 'writes', 'consumes', 'dims'):
+        assert col in rendered
+    # State-side names visible (after argspec rebinding).
+    assert 'in_a' in rendered and 'in_b' in rendered
+    assert 'sum' in rendered and 'doubled' in rendered
+
+
+def test_conveyance_summary_unnamed_default():
+    """An unnamed Conveyance still renders a usable header."""
+    p = Primitive(adder, output_spec=('sum',))
+    c = Conveyance([Instruction(p)])
+    rendered = c.summary()
+    assert '<Conveyance>' in rendered
+
+
+def test_conveyance_name_default():
+    """``name`` defaults to ``None`` and round-trips when provided."""
+    p = Primitive(adder, output_spec=('sum',))
+    c1 = Conveyance([Instruction(p)])
+    c2 = Conveyance([Instruction(p)], name='c2')
+    assert c1.name is None
+    assert c2.name == 'c2'
