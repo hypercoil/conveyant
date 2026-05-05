@@ -67,6 +67,38 @@ class ResolvedIncompleteStateHandler(str, Enum):
     TRY_DEFAULT = "try_default"
 
 
+class PrimitivePurity(str, Enum):
+    """How a ``Primitive`` interacts with reference-typed inputs.
+
+    - ``STRICT``: the primitive does not mutate its inputs and may
+      be safely cached, lifted, or evaluated by an alternative
+      interpreter. This is the default and is what every Phase 1
+      primitive implicitly satisfied.
+    - ``REF``: the primitive may mutate its inputs by design (e.g.
+      ``pyvista.Plotter`` threading). The runtime suppresses the
+      implicit-mutation diagnostic, and lift-out skips the step.
+    - ``MUTATING``: same as ``REF`` plus a runtime diagnostic when a
+      shallow check detects that an input value's identity was
+      replaced and the new value was not declared as an output.
+    """
+
+    STRICT = "strict"
+    REF = "ref"
+    MUTATING = "mutating"
+
+
+class ImplicitMutationWarning(UserWarning):
+    """Emitted by ``MUTATING`` primitives when an input is mutated.
+
+    The mutation is correct for ``MUTATING`` primitives by contract,
+    but downstream consumers need to know which state key was
+    affected so they can decide whether to mark themselves as
+    consumers, declare the value as an output, or relax their own
+    purity. ``STRICT`` primitives never see this diagnostic; ``REF``
+    primitives suppress it by design.
+    """
+
+
 class IncompleteStateSentinel:
     pass
 
@@ -77,6 +109,31 @@ class IncompleteStateError(Exception):
 
 class FallbackToDefault:
     pass
+
+
+class _Unset:
+    """Sentinel distinguishing "argument not provided" from
+    "explicitly ``None``". Used by ``Conveyance.with_pre`` /
+    ``with_post`` so callers can override ``returns`` to ``None``
+    (i.e. no filter) without that being indistinguishable from a
+    default-preserve.
+    """
+
+    _instance: '_Unset | None' = None
+
+    def __new__(cls) -> '_Unset':
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __repr__(self) -> str:
+        return '<UNSET>'
+
+    def __bool__(self) -> bool:
+        return False
+
+
+_UNSET = _Unset()
 
 
 class ImplicitBroadcastWarning(UserWarning):
@@ -103,6 +160,7 @@ class PrimitiveConfig:
     indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
         IndeterminateOutputSpecHandler.FALLBACK
     )
+    purity: PrimitivePurity = PrimitivePurity.STRICT
     meta: bool = False
 
 
@@ -285,6 +343,17 @@ class InstructionProtocol(Protocol):
     consumes: set[str]
     composition_parameter_order: CompositionParameterOrder
 
+    @property
+    def purity(self) -> PrimitivePurity:
+        """Effective purity of this node.
+
+        For composite nodes (``Conveyance``, ``Map``) this is the
+        *least pure* purity among contained primitives, since the
+        composite is at least as mutable as its weakest link. ``2.1``
+        consults this to decide whether a step is safe to lift.
+        """
+        ...
+
     def run(self, state: State) -> State:
         ...
 
@@ -420,6 +489,10 @@ class Primitive:
     @property
     def output_schema(self) -> Mapping[str, Type]:
         return self.signature.output_schema
+
+    @property
+    def purity(self) -> PrimitivePurity:
+        return self.cfg.purity
 
     @staticmethod
     def force_all_kwargs(
@@ -1415,6 +1488,10 @@ class Instruction:
     def composition_parameter_order(self) -> CompositionParameterOrder:
         return self.argspec.composition_parameter_order
 
+    @property
+    def purity(self) -> PrimitivePurity:
+        return self.prim.purity
+
     def _run_no_update(
         self, state: State,
     ) -> tuple[State, Mapping[str, Any]]:
@@ -1651,6 +1728,10 @@ class Map:
     def composition_parameter_order(self) -> CompositionParameterOrder:
         return self.instruction.composition_parameter_order
 
+    @property
+    def purity(self) -> PrimitivePurity:
+        return self.instruction.purity
+
     def configure(self, **params) -> Map:
         cfg = MapConfig(**params)
         return dataclasses.replace(self, cfg=cfg)
@@ -1847,6 +1928,19 @@ def _node_label(inst: 'InstructionProtocol') -> str:
     return type(inst).__name__
 
 
+def _instruction_doc(inst: 'InstructionProtocol') -> str | None:
+    """Best-effort docstring for an ``InstructionProtocol`` node."""
+    prim = getattr(inst, 'prim', None)
+    if prim is not None:
+        return prim.fn.__doc__
+    inner = getattr(inst, 'instruction', None)
+    if inner is not None:
+        return _instruction_doc(inner)
+    if isinstance(inst, Conveyance):
+        return inst.composed_doc() or None
+    return None
+
+
 def _raw_signature_of(inst: 'InstructionProtocol') -> PrimitiveSignature:
     """Return the un-annotated signature for composition.
 
@@ -1966,6 +2060,14 @@ class Conveyance:
     returns: Sequence[str] | None = None
     name: str | None = None
 
+    def __post_init__(self) -> None:
+        # Splice composed docstring onto the instance so introspection
+        # (`obj.__doc__`) reflects the pipeline's content. The class-
+        # level `__doc__` is unaffected.
+        composed = self.composed_doc()
+        if composed:
+            object.__setattr__(self, '__doc__', composed)
+
     @property
     def __signature__(self) -> inspect.Signature:
         return self.signature.signature
@@ -2059,6 +2161,26 @@ class Conveyance:
             return CompositionParameterOrder.LEFT_FIRST
         return self.instructions[0].composition_parameter_order
 
+    @property
+    def purity(self) -> PrimitivePurity:
+        """Least-strict purity across contained instructions.
+
+        ``Conveyance`` is at least as mutable as its weakest step,
+        so the conveyance's effective purity is the least-strict of
+        any sub-instruction (``MUTATING > REF > STRICT``).
+        """
+        order = (
+            PrimitivePurity.STRICT,
+            PrimitivePurity.REF,
+            PrimitivePurity.MUTATING,
+        )
+        worst = PrimitivePurity.STRICT
+        for inst in self.instructions:
+            p = inst.purity
+            if order.index(p) > order.index(worst):
+                worst = p
+        return worst
+
     def run(self, state: State) -> State:
         for instruction in self.instructions:
             state = instruction.run(state)
@@ -2093,6 +2215,70 @@ class Conveyance:
             if k in self.returns
         }
         return returns
+
+    def with_pre(
+        self,
+        *pre: 'InstructionProtocol',
+        returns: Sequence[str] | None = _UNSET,
+    ) -> 'Conveyance':
+        """Return a new Conveyance with ``pre`` prepended.
+
+        Sugar over ``Conveyance([*pre, *self.instructions], ...)``.
+        ``name`` is preserved. ``returns`` is preserved unless
+        explicitly overridden — pass ``returns=None`` to expose
+        every state key, or a tuple/list to filter. Replaces the
+        legacy ``splice_on(f, occlusion=...)`` use case.
+        """
+        new_returns = (
+            self.returns if returns is _UNSET else returns
+        )
+        return Conveyance(
+            instructions=[*pre, *self.instructions],
+            returns=new_returns,
+            name=self.name,
+        )
+
+    def with_post(
+        self,
+        *post: 'InstructionProtocol',
+        returns: Sequence[str] | None = _UNSET,
+    ) -> 'Conveyance':
+        """Return a new Conveyance with ``post`` appended.
+
+        Sugar over ``Conveyance([*self.instructions, *post], ...)``.
+        ``name`` is preserved. ``returns`` is preserved unless
+        explicitly overridden — postfix transformations frequently
+        introduce new outputs that the caller wants to expose, so
+        pass ``returns=('new_key',)`` (or ``None`` for no filter)
+        to redirect the public surface.
+        """
+        new_returns = (
+            self.returns if returns is _UNSET else returns
+        )
+        return Conveyance(
+            instructions=[*self.instructions, *post],
+            returns=new_returns,
+            name=self.name,
+        )
+
+    def composed_doc(self) -> str:
+        """Compose docstrings from each step into one document.
+
+        Walks the instruction tree, harvests each primitive's
+        ``fn.__doc__``, and returns a numbered summary suitable for
+        a generated ``Conveyance.__doc__``. Steps without a docstring
+        are skipped silently.
+        """
+        parts: list[str] = []
+        if self.name:
+            parts.append(f'Conveyance: {self.name}')
+        for i, inst in enumerate(self.instructions):
+            doc = _instruction_doc(inst)
+            if doc:
+                parts.append(f'Step {i}: {doc.strip()}')
+        if self.returns is not None:
+            parts.append(f'Returns: {", ".join(self.returns)}')
+        return '\n\n'.join(parts)
 
     def summary(self) -> str:
         """Render the pipeline as a tabular diagnostic.
