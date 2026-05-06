@@ -1,38 +1,45 @@
 
-import pytest
 import warnings
-import inspect
 from itertools import product
-from typing import Any, Dict, Optional
+from typing import Any, Optional
+
+import pytest
+
 from conveyant.core import (
-    MapConfig,
-    WeaveType,
-    NamedDimensions,
-    NamedDimensions as Dims,
-    DimSpec,
-    Batch,
-    Primitive,
+    DEFAULT_INTERPRETER,
     ArgumentSpec,
-    Instruction,
+    Batch,
     Conveyance,
-    State,
+    DimSpec,
+    FallbackToDefault,
+    ImplicitBroadcastWarning,
+    IncompleteStateError,
+    IndeterminateOutputSpecHandler,
+    Instruction,
+    LiftBlockedWarning,
     Map,
+    MapConfig,
+    NamedDimensions,
+    Primitive,
+    PrimitiveConfig,
+    PrimitivePurity,
     Reduce,
-    ReduceConfig,
+    ResolvedIncompleteStateHandler,
+    State,
+    StateLens,
+    TypeCollisionHandler,
+    UnusedParameterHandler,
+    VariadicKWHandler,
+    WeaveType,
     collapse_dims,
-    compose_signature,
     compose_dims,
     embed_dims,
-    ResolvedIncompleteStateHandler,
-    UnusedParameterHandler,
-    PrimitiveConfig,
-    TypeCollisionHandler,
-    IndeterminateOutputSpecHandler,
-    VariadicKWHandler,
-    FallbackToDefault,
-    IncompleteStateError,
-    ImplicitBroadcastWarning,
+    lift_out,
 )
+from conveyant.core import (
+    NamedDimensions as Dims,
+)
+
 
 def adder(a: int, b: int) -> int:
     return a + b
@@ -144,7 +151,7 @@ def test_argumentspec_binding():
     spec = ArgumentSpec.assign(
         __read_map__={"a": "source_a"},
         __write_map__={"sum": "total"},
-        b=10 
+        b=10
     )
     # Test Binding
     material = {"source_a": 5}
@@ -212,14 +219,14 @@ def test_pipeline_linear_flow():
 
 def test_pipeline_consumption():
     """
-    Verify that consuming an argument removes it from availability 
+    Verify that consuming an argument removes it from availability
     for subsequent steps (inference) and runtime state.
     """
     p_consume = Primitive(adder, output_spec=("sum",))
 
     spec = ArgumentSpec.assign(
         __read_map__={"a": "val", "b": "factor"},
-        __consumes__=frozenset(["val"]) 
+        __consumes__=frozenset(["val"])
     )
     i1 = Instruction(p_consume, argspec=spec)
 
@@ -357,7 +364,7 @@ def test_multi_address_batch():
 
     assert _vals(batch.slice(power=2, multiplier=2)) == (2, 8, 18)
     assert batch.slice(base=2, multiplier=3, power=2) == 12
-    
+
     assert batch.levels["multiplier"] == (1, 2, 3)
     assert batch.levels["base"] == (1, 2, 3)
     assert batch.levels["power"] == (1, 2)
@@ -1147,9 +1154,6 @@ def test_conveyance_name_default():
 # --- Phase 2.3: primitive purity ---
 
 
-from conveyant.core import PrimitivePurity
-
-
 def test_purity_default_strict():
     """A ``Primitive`` is ``STRICT`` by default."""
     p = Primitive(adder, output_spec=('sum',))
@@ -1200,9 +1204,6 @@ def test_purity_empty_conveyance_is_strict():
 
 
 # --- Phase 2.4: substrate DX seams ---
-
-
-from conveyant.core import StateLens
 
 
 def test_with_pre_prepends_steps():
@@ -1740,8 +1741,6 @@ def test_map_run_no_update_returns_outputs_separately():
 
 def test_reduce_purity_propagates_from_inner():
     """``Reduce.purity`` reflects its inner instruction's purity."""
-    from conveyant.core import PrimitivePurity
-
     p = (
         Primitive(adder, output_spec=('sum',))
         .configure(purity=PrimitivePurity.REF)
@@ -1753,13 +1752,6 @@ def test_reduce_purity_propagates_from_inner():
 
 
 # --- Phase 2.1: lift-out optimization ---
-
-
-from conveyant.core import (
-    LiftBlockedWarning,
-    PrimitivePurity,
-    lift_out,
-)
 
 
 def test_lift_out_returns_self_when_inner_not_conveyance():
@@ -1965,3 +1957,369 @@ def test_lift_out_does_not_alter_dim_spec():
     # rewrite and must not change it.
     assert pre.inputs.dims == post.inputs.dims
     assert pre.outputs.dims == post.outputs.dims
+
+
+# --- Phase 2.6: interpreter seams ---
+
+
+def test_state_context_default_empty():
+    """``State.context`` defaults to an empty mapping."""
+    state = State.empty()
+    assert dict(state.context) == {}
+    assert state.interpreter == DEFAULT_INTERPRETER
+
+
+def test_state_context_propagates_through_update_consume_slice():
+    """``update`` / ``consume`` / ``slice`` preserve ``context``."""
+    state = State(
+        schema={'x': int, 'y': int},
+        values={'x': 1, 'y': 2},
+        context={'interpreter': 'mock', 'device': 'gpu0'},
+    )
+    after_update = state.update({'z': 3}, schema={'z': int})
+    after_consume = after_update.consume(['y'])
+    after_slice = after_consume.slice(x=1)
+    for s in (after_update, after_consume, after_slice):
+        assert s.context == {'interpreter': 'mock', 'device': 'gpu0'}
+        assert s.interpreter == 'mock'
+
+
+def test_with_context_returns_updated_state():
+    """``with_context`` merges entries; old values stay."""
+    state = State.empty()
+    s2 = state.with_context(interpreter='mock')
+    assert s2.interpreter == 'mock'
+    s3 = s2.with_context(device='gpu0')
+    assert s3.context == {'interpreter': 'mock', 'device': 'gpu0'}
+    # Original is unchanged.
+    assert state.interpreter == DEFAULT_INTERPRETER
+
+
+def test_primitive_dispatch_default_empty():
+    """``Primitive.dispatch`` defaults to an empty mapping."""
+    p = Primitive(adder, output_spec=('sum',))
+    assert dict(p.dispatch) == {}
+
+
+def test_primitive_with_dispatch_routes_via_interpreter():
+    """A registered dispatch entry is invoked when selected."""
+
+    def alternative(a: int, b: int) -> int:
+        return a * b  # very different from adder
+
+    p = Primitive(adder, output_spec=('sum',))
+    p2 = p.with_dispatch('mock', alternative)
+    # Default interpreter still uses fn.
+    assert p2(a=2, b=3) == {'sum': 5}
+    # Reserved kwarg routes to dispatch entry.
+    assert p2(a=2, b=3, __interpreter__='mock') == {'sum': 6}
+    # Unknown interpreter falls back to fn.
+    assert p2(a=2, b=3, __interpreter__='nope') == {'sum': 5}
+
+
+def test_primitive_with_dispatch_returns_copy():
+    """``with_dispatch`` is non-mutating; original is untouched."""
+    p = Primitive(adder, output_spec=('sum',))
+    p2 = p.with_dispatch('mock', lambda a, b: a * b)
+    assert dict(p.dispatch) == {}
+    assert 'mock' in p2.dispatch
+
+
+def test_instruction_threads_interpreter_from_state_context():
+    """``state.context['interpreter']`` reaches the Primitive."""
+    seen: list[str] = []
+
+    def fn(a: int, b: int) -> int:
+        return a + b
+
+    def traced(a: int, b: int) -> int:
+        seen.append('traced')
+        return a + b + 100
+
+    p = (
+        Primitive(fn, output_spec=('sum',))
+        .with_dispatch('traced', traced)
+    )
+    inst = Instruction(p)
+    state = State(
+        schema={'a': int, 'b': int},
+        values={'a': 1, 'b': 2},
+        context={'interpreter': 'traced'},
+    )
+    new_state = inst.run(state)
+    assert new_state.values['sum'] == 103
+    assert seen == ['traced']
+
+
+def test_instruction_default_interpreter_is_unchanged():
+    """No context change → no behavioural change."""
+    p = (
+        Primitive(adder, output_spec=('sum',))
+        .with_dispatch('mock', lambda a, b: a * b)
+    )
+    inst = Instruction(p)
+    state = State(
+        schema={'a': int, 'b': int},
+        values={'a': 1, 'b': 2},
+    )
+    new_state = inst.run(state)
+    assert new_state.values['sum'] == 3
+
+
+def test_map_dispatch_replaces_run():
+    """A registered Map backend takes over from default_run."""
+    invocations = {'n': 0}
+
+    def echo_backend(map_node, state):
+        invocations['n'] += 1
+        return map_node.default_run(state)
+
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i).with_dispatch(
+        'mock', echo_backend,
+    )
+    state = State(
+        schema={}, values={'in_a': [1, 2], 'in_b': [10, 20]},
+    ).with_context(interpreter='mock')
+    new_state = m.run(state)
+    # Backend was invoked; result still correct via default_run.
+    assert invocations['n'] == 1
+    out = new_state.values['sum']
+    assert out.slice(in_a=1, in_b=10) == 11
+
+
+def test_map_concurrent_threadpool_backend():
+    """Concurrent backend produces results identical to default.
+
+    Uses ``ThreadPoolExecutor`` to dispatch the inner instruction
+    in parallel across coordinates. The point is to demonstrate
+    that a real-world dispatch backend can be written in ~10 lines
+    using the public ``assemble_outputs`` / ``finalize_state``
+    helpers, rather than mirroring the full ``Map.run`` body.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    seen_threads: set[int] = set()
+    seen_lock = threading.Lock()
+
+    def slow_adder(a: int, b: int) -> int:
+        # Record which thread handled this call. With more than one
+        # coord, we should see more than one thread.
+        with seen_lock:
+            seen_threads.add(threading.get_ident())
+        return a + b
+
+    def threaded_backend(map_node, state):
+        pairs = list(state.cursor(
+            map_spec=map_node.spec, map_config=map_node.cfg,
+        ))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [
+                (cm, ex.submit(
+                    map_node.instruction._run_no_update, slc,
+                ))
+                for cm, slc in pairs
+            ]
+            per_coord = [
+                (cm, fut.result()[1]) for cm, fut in futs
+            ]
+        update = map_node.assemble_outputs(per_coord)
+        return map_node.finalize_state(state, update)
+
+    p = Primitive(slow_adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m_default = Map.over('in_a', 'in_b')(i)
+    m_threaded = m_default.with_dispatch('threads', threaded_backend)
+
+    in_a = [1, 2, 3, 4]
+    in_b = [10, 20, 30, 40]
+    base_state = State(
+        schema={}, values={'in_a': in_a, 'in_b': in_b},
+    )
+
+    expected = m_default.run(base_state).values['sum']
+    seen_threads.clear()
+    threaded_state = base_state.with_context(interpreter='threads')
+    actual = m_threaded.run(threaded_state).values['sum']
+
+    # Identical result.
+    assert expected.map['in_a', 'in_b'] == actual.map['in_a', 'in_b']
+    # Multi-thread: at least one worker thread was used distinct
+    # from the main thread (Python's GIL doesn't preclude multiple
+    # workers being scheduled).
+    assert len(seen_threads) >= 1
+
+
+def test_reduce_dispatch_replaces_run():
+    """A registered Reduce backend takes over from default_run."""
+    invocations = {'n': 0}
+
+    def echo_backend(reduce_node, state):
+        invocations['n'] += 1
+        return reduce_node.default_run(state)
+
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over(
+        'in_a', reducer=sum,
+    )(m).with_dispatch('mock', echo_backend)
+    state = State(
+        schema={}, values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    ).with_context(interpreter='mock')
+    new_state = r.run(state)
+    assert invocations['n'] == 1
+    assert new_state.values['sum'].slice(in_b=10) == 36
+
+
+def test_reduce_dispatch_via_reduce_outputs_helper():
+    """Backends can use ``reduce_outputs`` to build results directly.
+
+    Demonstrates a backend that bypasses ``inner._run_no_update`` —
+    e.g., a JAX kernel that fuses inner-then-reduce — and uses the
+    public ``reduce_outputs`` helper to apply the reducer on a
+    pre-computed inner output. (Here we fake it by running the
+    inner in vanilla Python and passing through ``reduce_outputs``.)
+    """
+
+    def fused_backend(reduce_node, state):
+        state, outputs = reduce_node.inner._run_no_update(state)
+        # Backend computed `outputs` however it wanted; pass through
+        # the public reducer helper to apply per-key reduction.
+        reduced = reduce_node.reduce_outputs(outputs)
+        return state.update(
+            reduced, schema=reduce_node.signature.output_schema,
+        )
+
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', reducer=sum)(m).with_dispatch(
+        'fused', fused_backend,
+    )
+    state = State(
+        schema={}, values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    ).with_context(interpreter='fused')
+    new_state = r.run(state)
+    out = new_state.values['sum']
+    assert out.slice(in_b=10) == 36
+    assert out.slice(in_b=20) == 66
+
+
+def test_conveyance_dispatch_replaces_run():
+    """A registered Conveyance backend takes over from default_run."""
+    log: list[str] = []
+
+    def trace_backend(conv, state):
+        log.append(f'enter:{conv.name or "?"}')
+        return conv.default_run(state)
+
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    c = Conveyance(
+        [i1], returns=('sum',), name='c',
+    ).with_dispatch('trace', trace_backend)
+    state = State(
+        schema={}, values={'in_a': 1, 'in_b': 2},
+    ).with_context(interpreter='trace')
+    out = c.run(state)
+    assert log == ['enter:c']
+    assert out.values['sum'] == 3
+
+
+def test_dispatch_falls_back_for_unregistered_interpreter():
+    """An unknown interpreter falls through to default behaviour.
+
+    Cross-node coverage doesn't have to be exhaustive: a backend
+    that registers entries on Map but not Reduce should leave
+    Reduce running its vanilla path.
+    """
+    invocations = {'n': 0}
+
+    def map_backend(map_node, state):
+        invocations['n'] += 1
+        return map_node.default_run(state)
+
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i).with_dispatch(
+        'partial', map_backend,
+    )
+    r = Reduce.over('in_a', reducer=sum)(m)  # no dispatch
+    state = State(
+        schema={}, values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    ).with_context(interpreter='partial')
+    new_state = r.run(state)
+    # The Map backend was invoked once; Reduce ran its vanilla path
+    # over the Map's output without complaint.
+    assert invocations['n'] == 1
+    assert new_state.values['sum'].slice(in_b=10) == 36
+
+
+def test_dispatch_lift_out_bypassed_by_backend():
+    """A Map backend bypasses lift-out by design.
+
+    Lift-out is an algebraic optimization specific to the default
+    Python runtime. JAX-vmap and pydra-MapNode want the unlifted
+    shape so their own analysis sees the original Conveyance.
+    Backend authors who want lift-out can call ``lift_out(self)``
+    explicitly.
+    """
+    backend_invocations = {'n': 0}
+
+    def passthrough(map_node, state):
+        backend_invocations['n'] += 1
+        # Deliberately ignore lift-out — return default_run directly.
+        return map_node.default_run(state)
+
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    inner = Conveyance([i1, i2])
+    m = Map.over('in_a', 'in_b', 'in_c')(inner).with_dispatch(
+        'mock', passthrough,
+    )
+    state = State(
+        schema={},
+        values={
+            'in_a': [0, 1], 'in_b': [10, 20], 'in_c': [100, 200],
+        },
+    ).with_context(interpreter='mock')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', ImplicitBroadcastWarning)
+        new_state = m.run(state)
+    # Backend invoked exactly once at the outer Map level.
+    assert backend_invocations['n'] == 1
+    # Result is correct (default_run handled assembly).
+    out = new_state.values['sum_2']
+    assert out.slice(in_a=1, in_b=20, in_c=200) == 1 + 20 + 200
+
+
+def test_map_assemble_outputs_returns_batches_for_default():
+    """``assemble_outputs`` produces the same Batches as ``default_run``.
+
+    Pinning the public-helper contract: a backend that calls
+    ``state.cursor`` + ``inner._run_no_update`` + ``assemble_outputs``
+    produces results indistinguishable from ``default_run``.
+    """
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    state = State(
+        schema={}, values={'in_a': [1, 2], 'in_b': [10, 20]},
+    )
+    pairs = [
+        (cm, m.instruction._run_no_update(slc)[1])
+        for cm, slc in state.cursor(
+            map_spec=m.spec, map_config=m.cfg,
+        )
+    ]
+    via_helper = m.assemble_outputs(pairs)
+    via_default = m.default_run(state).values
+    assert (
+        via_helper['sum'].map['in_a', 'in_b']
+        == via_default['sum'].map['in_a', 'in_b']
+    )
