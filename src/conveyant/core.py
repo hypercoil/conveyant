@@ -133,6 +133,36 @@ class FallbackToDefault:
     pass
 
 
+def _as_dim_tuple(v: str | tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize a ``NamedDimensions`` cell to a tuple of dim names.
+
+    ``NamedDimensions`` cells store either a single dim name (str)
+    or a tuple of dim names. The empty string represents a scalar.
+    Most algebraic operators want tuple form internally; this is
+    the canonical coercion. Inverse: ``_normalize_dim_tuple``.
+    """
+    if isinstance(v, str):
+        return (v,) if v else ()
+    return tuple(v)
+
+
+def _normalize_dim_tuple(
+    dims: tuple[str, ...],
+) -> str | tuple[str, ...]:
+    """Inverse of ``_as_dim_tuple``: collapse one-element tuples
+    back to a bare string, empty tuples to ``()``.
+
+    Mirrors the convention used by ``embed_dims`` and
+    ``collapse_dims`` so that algebraic operators round-trip
+    cleanly.
+    """
+    if not dims:
+        return ()
+    if len(dims) == 1:
+        return dims[0]
+    return dims
+
+
 class _Unset:
     """Sentinel distinguishing "argument not provided" from
     "explicitly ``None``". Used by ``Conveyance.with_pre`` /
@@ -167,6 +197,20 @@ class ImplicitBroadcastWarning(UserWarning):
     see declared. Wrapping the instruction in an explicit
     ``Map.over(*dims)`` recovers the introspection and lets the
     engine deduplicate work across coordinate iterations.
+    """
+
+
+class LiftBlockedWarning(UserWarning):
+    """Emitted when lift-out cannot apply to a ``Map(Conveyance)``.
+
+    Sibling of ``ImplicitBroadcastWarning``: that one signals
+    *invisible* iteration; this one signals *visible* iteration that
+    the engine declined to lift. The most common cause is a
+    non-``STRICT`` step in the inner conveyance — lift-out is unsafe
+    in the presence of mutation. The message names the blocking
+    step and its purity so callers can decide whether to relax the
+    purity flag, restructure the pipeline, or accept the call-count
+    penalty.
     """
 
 
@@ -350,7 +394,7 @@ class DimSpec:
         Given an output variable, infer the parameters that provide the
         dimensions of that variable.
         """
-        dim_names = self.outputs.dims[var]
+        dim_names = _as_dim_tuple(self.outputs.dims[var])
         return sum(
             [self.input_dims[e] for e in dim_names],
             (),
@@ -1828,6 +1872,19 @@ class Map:
         cfg = MapConfig(**params)
         return dataclasses.replace(self, cfg=cfg)
 
+    @cached_property
+    def _lifted(self) -> 'InstructionProtocol':
+        """Cached lift-out rewrite.
+
+        Returns ``self`` when no rewrite applies (inner isn't a
+        Conveyance, or purity blocks the lift). Otherwise returns a
+        ``Conveyance`` whose steps each iterate their minimal outer
+        sub-spec — see ``lift_out``. Caching ensures the static
+        analysis (and any ``LiftBlockedWarning``) fires once per
+        Map instance, not once per ``run`` call.
+        """
+        return lift_out(self)
+
     def run(self, state: State) -> State:
         """Iterate ``self.spec`` over ``state``; collect a Batch.
 
@@ -1842,7 +1899,13 @@ class Map:
         outer's spanning params (resolved via ``DimSpec`` from the
         output's declared dim names) plus any residual dims carried
         by the inner output.
+
+        When the inner is a ``Conveyance`` and every step is
+        ``STRICT``, dispatches through ``self._lifted`` so each step
+        runs over the minimal outer sub-spec it actually depends on.
         """
+        if self._lifted is not self:
+            return self._lifted.run(state)
 
         def _outer_dims(k: str) -> tuple[str, ...]:
             if k not in self.spec.outputs.dims:
@@ -1905,8 +1968,11 @@ class Map:
 
         Mirrors ``Conveyance._run_no_update`` so that a wrapping
         node (``Reduce``, another ``Map``, ...) can intercept the
-        Map's output Batches before they land in state.
+        Map's output Batches before they land in state. Dispatches
+        through the lift-out rewrite the same way ``run`` does.
         """
+        if self._lifted is not self:
+            return self._lifted._run_no_update(state)
         new_state = self.run(state)
         result = {
             k: v
@@ -2319,26 +2385,21 @@ def embed_dims(outer: DimSpec, inner: DimSpec) -> DimSpec:
     the inner). Keys present on only one side pass through verbatim.
     """
 
-    def _as_tuple(v: str | tuple[str, ...]) -> tuple[str, ...]:
-        if isinstance(v, str):
-            return (v,) if v else ()
-        return tuple(v)
-
     def _merge(
         outer_v: str | tuple[str, ...] | None,
         inner_v: str | tuple[str, ...] | None,
     ) -> str | tuple[str, ...]:
-        outer_t = _as_tuple(outer_v) if outer_v is not None else ()
-        inner_t = _as_tuple(inner_v) if inner_v is not None else ()
+        outer_t = (
+            _as_dim_tuple(outer_v) if outer_v is not None else ()
+        )
+        inner_t = (
+            _as_dim_tuple(inner_v) if inner_v is not None else ()
+        )
         merged: list[str] = list(outer_t)
         for d in inner_t:
             if d not in merged:
                 merged.append(d)
-        if not merged:
-            return ()
-        if len(merged) == 1:
-            return merged[0]
-        return tuple(merged)
+        return _normalize_dim_tuple(tuple(merged))
 
     def _merge_keys(
         outer_map: Mapping[str, str | tuple[str, ...]],
@@ -2380,23 +2441,12 @@ def collapse_dims(inner: DimSpec, spec: DimSpec) -> DimSpec:
     Dims declared in ``spec.inputs[k]`` that are not present in
     ``inner.outputs[k]`` are silently ignored (no-op for that key).
     """
-
-    def _as_tuple(v: str | tuple[str, ...]) -> tuple[str, ...]:
-        if isinstance(v, str):
-            return (v,) if v else ()
-        return tuple(v)
-
     new_outputs: dict[str, str | tuple[str, ...]] = {}
     for k, dims in inner.outputs.dims.items():
-        collapse_t = _as_tuple(spec.inputs.dims.get(k, ()))
-        dims_t = _as_tuple(dims)
+        collapse_t = _as_dim_tuple(spec.inputs.dims.get(k, ()))
+        dims_t = _as_dim_tuple(dims)
         residual = tuple(d for d in dims_t if d not in collapse_t)
-        if not residual:
-            new_outputs[k] = ()
-        elif len(residual) == 1:
-            new_outputs[k] = residual[0]
-        else:
-            new_outputs[k] = residual
+        new_outputs[k] = _normalize_dim_tuple(residual)
     return DimSpec(
         inputs=inner.inputs,
         outputs=NamedDimensions(new_outputs),
@@ -2671,3 +2721,152 @@ class Conveyance:
                     sep.join('-' * w for w in widths)
                 )
         return '\n'.join(lines)
+
+
+def _outer_dim_dependencies(
+    steps: Sequence['InstructionProtocol'],
+    outer_keys: FrozenSet[str],
+) -> list[FrozenSet[str]]:
+    """Per-step set of outer state-keys this step transitively reads.
+
+    For each step ``S`` in ``steps``:
+      - direct deps = ``S``'s read-set ∩ ``outer_keys``,
+      - transitive deps = union over earlier producers' deps for any
+        non-iterated state key ``S`` reads.
+
+    Returns a list aligned with ``steps``: ``deps[i]`` is the set of
+    outer keys ``steps[i]`` depends on. Used by ``lift_out`` to
+    decide each step's minimal iteration sub-spec.
+    """
+    producer: dict[str, int] = {}
+    deps: list[FrozenSet[str]] = []
+    for i, step in enumerate(steps):
+        reads = frozenset(_raw_signature_of(step).parameters)
+        d: set[str] = set()
+        for k in reads:
+            if k in outer_keys:
+                d.add(k)
+            elif k in producer:
+                d |= deps[producer[k]]
+        deps.append(frozenset(d))
+        for w in _raw_signature_of(step).output_schema:
+            producer[w] = i
+    return deps
+
+
+def _restrict_map_spec(
+    spec: DimSpec,
+    keep_keys: FrozenSet[str],
+    output_keys: tuple[str, ...],
+) -> DimSpec:
+    """Build a sub-spec of ``spec`` retaining only ``keep_keys``.
+
+    The resulting spec iterates a subset of the original outer keys
+    and re-declares each output in ``output_keys`` over the
+    surviving dim names (in the order they first appeared in the
+    original spec).
+    """
+    new_inputs = {
+        k: v
+        for k, v in spec.inputs.dims.items()
+        if k in keep_keys
+    }
+    surviving: list[str] = []
+    for v in new_inputs.values():
+        for d in _as_dim_tuple(v):
+            if d not in surviving:
+                surviving.append(d)
+    # Keep output dims as a tuple to match the conventions
+    # ``Map.over`` produces — ``infer_spanning_params`` and
+    # downstream consumers iterate this as a sequence of dim names.
+    out_dims = tuple(surviving)
+    new_outputs = {k: out_dims for k in output_keys}
+    return DimSpec(
+        inputs=NamedDimensions(new_inputs),
+        outputs=NamedDimensions(new_outputs),
+    )
+
+
+def _first_non_strict_step(
+    steps: Sequence['InstructionProtocol'],
+) -> tuple[int, 'InstructionProtocol'] | None:
+    """First non-STRICT step (with its index), or ``None``."""
+    for i, step in enumerate(steps):
+        if step.purity is not PrimitivePurity.STRICT:
+            return i, step
+    return None
+
+
+def lift_out(map_node: 'Map') -> 'InstructionProtocol':
+    """Rewrite ``Map(D)(Conveyance(steps))`` for minimal iteration.
+
+    Static dim-dependency analysis (``_outer_dim_dependencies``)
+    computes, for each inner step, the subset of ``D`` that step
+    actually reads — directly or transitively through an earlier
+    step's outputs. Each step is then re-wrapped in a ``Map`` over
+    only that subset (or left bare when the subset is empty), so
+    no step runs more times than its data dependencies require.
+
+    Returns ``map_node`` unchanged when:
+      - the inner is not a ``Conveyance`` (nothing to lift);
+      - any inner step has ``purity != STRICT`` (lift is unsafe in
+        the presence of mutation — emits ``LiftBlockedWarning``).
+
+    The transformation is algebraic: the result is observably
+    equivalent to the original ``map_node.run`` modulo the call
+    count along each dim. ``returns`` and ``name`` of the inner
+    Conveyance are preserved.
+    """
+    inner = map_node.instruction
+    if not isinstance(inner, Conveyance):
+        return map_node
+    blocker = _first_non_strict_step(inner.instructions)
+    if blocker is not None:
+        idx, step = blocker
+        warnings.warn(
+            (
+                f'Lift-out blocked by step {idx} '
+                f'({_node_label(step)}) with purity '
+                f'{step.purity.value!r}; the wrapping Map will '
+                f'iterate the full inner conveyance per outer '
+                f'coord. Mark the step ``STRICT`` if it does not '
+                f'mutate its inputs to enable lift-out.'
+            ),
+            LiftBlockedWarning,
+            stacklevel=3,
+        )
+        return map_node
+
+    outer_keys = frozenset(map_node.spec.inputs.dims)
+    deps = _outer_dim_dependencies(
+        inner.instructions, outer_keys,
+    )
+    if all(d == outer_keys for d in deps):
+        # No step is strictly less dependent than the full outer;
+        # lifting would produce the same call count. Leaving as-is
+        # keeps the runtime path shorter.
+        return map_node
+
+    new_steps: list['InstructionProtocol'] = []
+    for step, d in zip(inner.instructions, deps):
+        if not d:
+            new_steps.append(step)
+            continue
+        output_keys = tuple(
+            _raw_signature_of(step).output_schema.keys()
+        )
+        partial_spec = _restrict_map_spec(
+            map_node.spec, d, output_keys,
+        )
+        new_steps.append(
+            Map(
+                instruction=step,
+                spec=partial_spec,
+                cfg=map_node.cfg,
+            )
+        )
+    return Conveyance(
+        instructions=new_steps,
+        returns=inner.returns,
+        name=inner.name,
+    )

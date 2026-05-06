@@ -11,6 +11,7 @@ from .core import (
     FallbackToDefault,
     ImplicitBroadcastWarning,
     ImplicitMutationWarning,
+    LiftBlockedWarning,
     IncompleteStateError,
     IncompleteStateSentinel,
     IndeterminateOutputSpecHandler,
@@ -37,6 +38,7 @@ from .core import (
     compose_dims,
     compose_signature,
     embed_dims,
+    lift_out,
 )
 
 __all__ = [
@@ -51,6 +53,7 @@ __all__ = [
     'FallbackToDefault',
     'ImplicitBroadcastWarning',
     'ImplicitMutationWarning',
+    'LiftBlockedWarning',
     'IncompleteStateError',
     'IncompleteStateSentinel',
     'IndeterminateOutputSpecHandler',
@@ -77,4 +80,5 @@ __all__ = [
     'compose_dims',
     'compose_signature',
     'embed_dims',
+    'lift_out',
 ]
