@@ -721,12 +721,11 @@ def test_multiverse():
 
     The optimal call count is ``len(a)*len(b) + len(a)*len(b)*len(c)``
     (== 36 here): ``i1`` runs once per ``(a, b)`` pair and ``i2``
-    runs once per ``(a, b, c)`` triple. Case 1 (steps Map'd at the
-    optimal granularity) hits 36 calls. Cases 2 / 3 / 4 will hit
-    higher counts until the lift-out optimization lands — see
-    ``DESIGN_LIFT_OUT.md``. This test asserts result correctness in
-    all four; the strict call-count assertions for 2 / 3 / 4 are
-    intentionally deferred.
+    runs once per ``(a, b, c)`` triple. With Phase 2.1 lift-out in
+    place, all four cases hit the optimal count: Case 1 by
+    construction, Cases 2 / 3 / 4 because ``Map.run`` rewrites
+    ``Map(D)(Conveyance(steps))`` so each step iterates only over
+    the outer-dim subset it actually depends on.
     """
     a = [0, 1, 2]
     b = [0, 10, 20]
@@ -786,10 +785,12 @@ def test_multiverse():
         assert observed == final_result, (
             f'case {idx} produced wrong result'
         )
-        if idx == 1:
-            # Case 1 is already the optimal decomposition; the
-            # other three need lift-out to match (deferred).
-            assert call_count['count'] == optimal_call_count
+        # Phase 2.1 lift-out: every algebraically equivalent form
+        # must hit the optimal call count.
+        assert call_count['count'] == optimal_call_count, (
+            f'case {idx}: expected {optimal_call_count} calls, '
+            f'got {call_count["count"]}'
+        )
 
 
 def test_implicit_broadcast_warns():
@@ -1749,3 +1750,218 @@ def test_reduce_purity_propagates_from_inner():
     m = Map.over('in_a', 'in_b')(i)
     r = Reduce.over('in_a', reducer=sum)(m)
     assert r.purity is PrimitivePurity.REF
+
+
+# --- Phase 2.1: lift-out optimization ---
+
+
+from conveyant.core import (
+    LiftBlockedWarning,
+    PrimitivePurity,
+    lift_out,
+)
+
+
+def test_lift_out_returns_self_when_inner_not_conveyance():
+    """``lift_out`` is a no-op for non-Conveyance inners."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    assert lift_out(m) is m
+
+
+def test_lift_out_partitions_conveyance_steps():
+    """Each inner step gets a Map over its minimal outer subset."""
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    inner = Conveyance([i1, i2])
+    outer = Map.over('in_a', 'in_b', 'in_c')(inner)
+    lifted = lift_out(outer)
+    assert isinstance(lifted, Conveyance)
+    assert len(lifted.instructions) == 2
+    # Step 0 (i1) iterates only (in_a, in_b).
+    assert isinstance(lifted.instructions[0], Map)
+    step0_keys = set(
+        lifted.instructions[0].spec.inputs.dims.keys()
+    )
+    assert step0_keys == {'in_a', 'in_b'}
+    # Step 1 (i2) iterates the full (in_a, in_b, in_c).
+    step1_keys = set(
+        lifted.instructions[1].spec.inputs.dims.keys()
+    )
+    assert step1_keys == {'in_a', 'in_b', 'in_c'}
+
+
+def test_lift_out_unwraps_outer_independent_step():
+    """A step with empty outer-dep is left bare (no Map wrapper)."""
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    m1 = Map.over('in_a', 'in_b')(i1)
+    inner = Conveyance([m1, i2])
+    outer = Map.over('in_c')(inner)
+    lifted = lift_out(outer)
+    assert isinstance(lifted, Conveyance)
+    # m1 already iterates (in_a, in_b) — no in_c dependency, so it
+    # is left as-is and runs once.
+    assert lifted.instructions[0] is m1
+    # i2 reads in_c → wrapped in Map(in_c).
+    assert isinstance(lifted.instructions[1], Map)
+    assert (
+        set(lifted.instructions[1].spec.inputs.dims) == {'in_c'}
+    )
+
+
+def test_lift_out_no_op_when_every_step_depends_on_full_outer():
+    """If no step is liftable, return the original Map."""
+    # i1 reads (in_a, in_b); i2 reads (sum_1, in_c). With outer
+    # (in_a, in_b, in_c), i1 needs (in_a, in_b) and i2 needs all
+    # three transitively — but if outer is just (in_a), both i1
+    # and i2 need {in_a} fully (i2 transitively via sum_1).
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_b'})
+    inner = Conveyance([i1, i2])
+    outer = Map.over('in_a', 'in_b')(inner)
+    lifted = lift_out(outer)
+    # Both steps depend on {in_a, in_b}; no fragmentation possible.
+    assert lifted is outer
+
+
+def test_lift_out_blocked_by_non_strict_purity():
+    """A non-STRICT inner step blocks lift-out and emits a warning."""
+    p_strict = Primitive(adder, output_spec=('sum_1',))
+    i1 = p_strict.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p_ref = (
+        Primitive(adder, output_spec=('sum_2',))
+        .configure(purity=PrimitivePurity.REF)
+    )
+    i2 = p_ref.bind(
+        __read_map__={'a': 'sum_1', 'b': 'in_c'},
+    )
+    inner = Conveyance([i1, i2])
+    outer = Map.over('in_a', 'in_b', 'in_c')(inner)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        result = lift_out(outer)
+    assert result is outer
+    blocked = [
+        w for w in caught
+        if issubclass(w.category, LiftBlockedWarning)
+    ]
+    assert len(blocked) == 1
+    msg = str(blocked[0].message)
+    assert 'ref' in msg.lower()
+    assert 'lift-out' in msg.lower() or 'lift' in msg.lower()
+
+
+def test_lift_out_caches_via_map():
+    """``Map._lifted`` caches; warning fires once, not per call."""
+    p_strict = Primitive(adder, output_spec=('sum_1',))
+    i1 = p_strict.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p_ref = (
+        Primitive(adder, output_spec=('sum_2',))
+        .configure(purity=PrimitivePurity.REF)
+    )
+    i2 = p_ref.bind(
+        __read_map__={'a': 'sum_1', 'b': 'in_c'},
+    )
+    inner = Conveyance([i1, i2])
+    m = Map.over('in_a', 'in_b', 'in_c')(inner)
+    a, b, c = [0, 1], [10, 20], [100, 200]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        # Two runs of the same Map instance — warning should fire
+        # once thanks to ``cached_property``.
+        m.run(State(
+            schema={}, values={'in_a': a, 'in_b': b, 'in_c': c},
+        ))
+        m.run(State(
+            schema={}, values={'in_a': a, 'in_b': b, 'in_c': c},
+        ))
+    blocked = [
+        w for w in caught
+        if issubclass(w.category, LiftBlockedWarning)
+    ]
+    assert len(blocked) == 1
+
+
+def test_lift_out_preserves_returns_and_name():
+    """The lifted Conveyance carries the inner's ``returns``/``name``."""
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    inner = Conveyance(
+        [i1, i2], returns=('sum_2',), name='inner-pipe',
+    )
+    outer = Map.over('in_a', 'in_b', 'in_c')(inner)
+    lifted = lift_out(outer)
+    assert isinstance(lifted, Conveyance)
+    assert lifted.returns == ('sum_2',)
+    assert lifted.name == 'inner-pipe'
+
+
+def test_lift_out_expensive_prefix():
+    """The expensive step runs only over its own minimal sub-space.
+
+    Mirrors the test sketch in ``DESIGN_LIFT_OUT.md``: an expensive
+    step ``X`` depends on (a, b) only; a cheap step ``Y`` depends on
+    its output plus c. Wrapping in ``Map(a, b, c)(Conveyance([X, Y]))``
+    must call ``X`` exactly ``len(a)*len(b)`` times — not
+    ``len(a)*len(b)*len(c)``.
+    """
+    expensive_count = {'n': 0}
+    cheap_count = {'n': 0}
+
+    def expensive(a: int, b: int) -> int:
+        expensive_count['n'] += 1
+        return a * 100 + b
+
+    def cheap(x: int, c: int) -> int:
+        cheap_count['n'] += 1
+        return x + c
+
+    p_x = Primitive(expensive, output_spec=('x',))
+    p_y = Primitive(cheap, output_spec=('y',))
+    i_x = p_x.bind(__read_map__={'a': 'a', 'b': 'b'})
+    i_y = p_y.bind(__read_map__={'x': 'x', 'c': 'c'})
+    inner = Conveyance([i_x, i_y], returns=('y',))
+    outer = Map.over('a', 'b', 'c')(inner)
+    top = Conveyance([outer], returns=('y',))
+    a = [1, 2, 3]
+    b = [10, 20]
+    c = [100, 200, 300, 400]
+    res = top(a=a, b=b, c=c)
+    # Correctness: every (a, b, c) triple maps to a*100 + b + c.
+    expected = {
+        (av, bv, cv): av * 100 + bv + cv
+        for av in a for bv in b for cv in c
+    }
+    assert res['y'].map['a', 'b', 'c'] == expected
+    # Optimality: expensive runs once per (a, b) — len(a)*len(b) = 6.
+    assert expensive_count['n'] == len(a) * len(b)
+    # Cheap runs once per (a, b, c) triple = 24.
+    assert cheap_count['n'] == len(a) * len(b) * len(c)
+
+
+def test_lift_out_does_not_alter_dim_spec():
+    """The Map's public ``dim_spec`` is unchanged by lift-out."""
+    p1 = Primitive(adder, output_spec=('sum_1',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('sum_2',))
+    i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+    inner = Conveyance([i1, i2])
+    outer = Map.over('in_a', 'in_b', 'in_c')(inner)
+    pre = outer.dim_spec
+    # Force the lift-out cache by accessing it once.
+    _ = outer._lifted
+    post = outer.dim_spec
+    # ``dim_spec`` is the algebraic surface; lift-out is a runtime
+    # rewrite and must not change it.
+    assert pre.inputs.dims == post.inputs.dims
+    assert pre.outputs.dims == post.outputs.dims
