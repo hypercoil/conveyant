@@ -1142,6 +1142,115 @@ def test_conveyance_summary_unnamed_default():
     assert '<Conveyance>' in rendered
 
 
+def test_conveyance_summary_preserves_duplicate_reads():
+    """Two prim params reading the same state key show twice.
+
+    The composed signature collapses duplicate state-key reads
+    into a single parameter slot (the external caller passes one
+    value), but the summary surface needs to show every internal
+    read so the diagnostic reflects what the primitive actually
+    sees. ``__read_map__={'a': 'sum', 'b': 'sum'}`` should show
+    ``'sum, sum'`` in the reads column, not just ``'sum'``.
+    """
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    rendered = Conveyance([i1, i2], name='pipe').summary()
+    # Find the line corresponding to step 1 (the duplicate-read step).
+    step_lines = [
+        ln for ln in rendered.splitlines() if ln.startswith('1 ')
+    ]
+    assert len(step_lines) == 1
+    assert 'sum, sum' in step_lines[0]
+
+
+def test_conveyance_summary_renders_map_step():
+    """A ``Map`` step renders with the inner labelled recursively."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    rendered = Conveyance([m], name='pipe').summary()
+    step_line = next(
+        ln for ln in rendered.splitlines() if ln.startswith('0 ')
+    )
+    assert 'Map(Instruction(adder))' in step_line
+    # Iterated state keys appear in the dim spec column.
+    assert 'in_a' in step_line and 'in_b' in step_line
+
+
+def test_conveyance_summary_renders_reduce_step():
+    """A ``Reduce`` step labels its full inner chain.
+
+    Without the recursive label, a Reduce step would render as a
+    bare ``'Reduce'`` — the user can't tell what's being reduced
+    or how the inner is shaped.
+    """
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', reducer=sum)(m)
+    rendered = Conveyance([r], name='pipe').summary()
+    step_line = next(
+        ln for ln in rendered.splitlines() if ln.startswith('0 ')
+    )
+    assert 'Reduce(Map(Instruction(adder)))' in step_line
+
+
+def test_conveyance_summary_does_not_recurse_into_nested_conveyance():
+    """A nested ``Conveyance`` step renders only at its surface.
+
+    A reader who wants the nested conveyance's per-step breakdown
+    should call ``summary()`` on the inner directly, indexed off
+    the outer's table (``outer.instructions[i].summary()``).
+    """
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    inner = Conveyance([i1, i2], returns=('doubled',), name='inner')
+    outer = Conveyance([inner], returns=('doubled',), name='outer')
+    rendered = outer.summary()
+    # The inner shows up as a single row (its name is the label).
+    step_lines = [
+        ln for ln in rendered.splitlines() if ln.startswith('0 ')
+    ]
+    assert len(step_lines) == 1
+    assert 'inner' in step_lines[0]
+    # The outer summary does *not* embed the inner's per-step
+    # contents — no 'Instruction(adder)' label leaks into the
+    # outer rendering.
+    assert 'Instruction(adder)' not in rendered
+    # But the inner's own summary does expose its steps.
+    inner_rendered = inner.summary()
+    assert inner_rendered.count('Instruction(adder)') == 2
+
+
+def test_conveyance_summary_with_named_dims():
+    """Dim-spec column shows declared input/output dim mapping.
+
+    A primitive with a ``set_dim`` declaration should expose that
+    declaration in its row, so the reader sees the dim contract
+    each step participates in.
+    """
+    def vector_op(x: list[int]) -> int:
+        return sum(x)
+    p = (
+        Primitive(vector_op, output_spec=('total',))
+        .set_dim(
+            inputs=NamedDimensions.spec(x='item'),
+            outputs=NamedDimensions.spec(total=()),
+        )
+    )
+    i = p.bind()
+    rendered = Conveyance([i], name='pipe').summary()
+    step_line = next(
+        ln for ln in rendered.splitlines() if ln.startswith('0 ')
+    )
+    # The declared input dim 'item' appears in the dim column.
+    assert 'item' in step_line
+
+
 def test_conveyance_name_default():
     """``name`` defaults to ``None`` and round-trips when provided."""
     p = Primitive(adder, output_spec=('sum',))
@@ -1901,10 +2010,10 @@ def test_lift_out_preserves_returns_and_name():
 def test_lift_out_expensive_prefix():
     """The expensive step runs only over its own minimal sub-space.
 
-    Mirrors the test sketch in ``DESIGN_LIFT_OUT.md``: an expensive
-    step ``X`` depends on (a, b) only; a cheap step ``Y`` depends on
-    its output plus c. Wrapping in ``Map(a, b, c)(Conveyance([X, Y]))``
-    must call ``X`` exactly ``len(a)*len(b)`` times — not
+    The motivating shape: an expensive step ``X`` depends on
+    ``(a, b)`` only; a cheap step ``Y`` depends on its output plus
+    ``c``. Wrapping in ``Map(a, b, c)(Conveyance([X, Y]))`` must
+    call ``X`` exactly ``len(a)*len(b)`` times — not
     ``len(a)*len(b)*len(c)``.
     """
     expensive_count = {'n': 0}
@@ -1982,6 +2091,20 @@ def test_state_context_propagates_through_update_consume_slice():
     for s in (after_update, after_consume, after_slice):
         assert s.context == {'interpreter': 'mock', 'device': 'gpu0'}
         assert s.interpreter == 'mock'
+
+
+def test_state_project_splits_into_state_and_dict():
+    """``project(keys)`` returns ``(state_minus_keys, projected)``."""
+    state = State(
+        schema={'x': int, 'y': int, 'z': int},
+        values={'x': 1, 'y': 2, 'z': 3},
+        context={'interpreter': 'mock'},
+    )
+    rest, projected = state.project({'x', 'z'})
+    assert projected == {'x': 1, 'z': 3}
+    assert dict(rest.values) == {'y': 2}
+    # Context survives the projection.
+    assert rest.context == {'interpreter': 'mock'}
 
 
 def test_with_context_returns_updated_state():

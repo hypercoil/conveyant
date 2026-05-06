@@ -72,25 +72,27 @@ class PrimitivePurity(str, Enum):
     .. warning::
 
        **PURITY CONTRACTS ARE NOT CURRENTLY ENFORCED AT RUNTIME.**
-       As of Phase 2.3, ``PrimitivePurity`` is *queryable* metadata
+       ``PrimitivePurity`` is *queryable* metadata
        (``Primitive.purity``, ``Instruction.purity``,
        ``Conveyance.purity``) but no runtime check verifies that a
-       ``STRICT``-flagged primitive leaves its inputs untouched, and
-       ``MUTATING`` does not raise the diagnostic described below.
-       The flag exists today to feed the Phase 2.1 lift-out gate
-       (only ``STRICT`` prefixes are safe to lift). The descriptions
-       below capture the *intended* future contract; do not rely on
-       any runtime guarantee until that landing.
+       ``STRICT``-flagged primitive leaves its inputs untouched,
+       and ``MUTATING`` does not raise the diagnostic described
+       below. The flag is currently only consumed by the lift-out
+       optimisation in ``Map.run`` — it gates whether an inner
+       Conveyance can be re-organised across the Map's iteration.
+       The descriptions below capture the *intended* future
+       contract; do not rely on any runtime guarantee until that
+       lands.
 
     - ``STRICT``: the primitive does not mutate its inputs and may
       be safely cached, lifted, or evaluated by an alternative
-      interpreter. This is the default and is what every Phase 1
-      primitive implicitly satisfied.
+      interpreter. This is the default.
     - ``REF``: the primitive may mutate its inputs by design (e.g.
-      ``pyvista.Plotter`` threading). The runtime would suppress the
-      implicit-mutation diagnostic, and lift-out skips the step.
-    - ``MUTATING``: same as ``REF`` plus a runtime diagnostic when a
-      shallow check detects that an input value's identity was
+      ``pyvista.Plotter`` threading). The runtime would suppress
+      the implicit-mutation diagnostic, and lift-out skips the
+      step.
+    - ``MUTATING``: same as ``REF`` plus a runtime diagnostic when
+      a shallow check detects that an input value's identity was
       replaced and the new value was not declared as an output.
     """
 
@@ -191,18 +193,18 @@ class ImplicitBroadcastWarning(UserWarning):
     """Emitted when ``Instruction._auto_broadcast`` fires.
 
     Auto-broadcast is correct but invisible to the orchestration
-    engine: the dim-dependency analysis described in
-    ``DESIGN_LIFT_OUT.md`` cannot reason about a broadcast it didn't
-    see declared. Wrapping the instruction in an explicit
-    ``Map.over(*dims)`` recovers the introspection and lets the
-    engine deduplicate work across coordinate iterations.
+    engine: the lift-out optimisation's dim-dependency analysis
+    cannot reason about a broadcast it didn't see declared.
+    Wrapping the instruction in an explicit ``Map.over(*dims)``
+    recovers the introspection and lets the engine deduplicate
+    work across coordinate iterations.
     """
 
 
 DEFAULT_INTERPRETER = 'default'
 """Reserved key for the default (vanilla Python) interpreter.
 
-Phase 2.6 wires the multi-interpreter seam at three places:
+The multi-interpreter seam is wired at three places:
 
 - ``Primitive.dispatch[key]`` — alternative implementations of the
   wrapped function. Used to swap a numpy primitive for its JAX
@@ -218,8 +220,8 @@ Phase 2.6 wires the multi-interpreter seam at three places:
 A given backend may register entries on *some* node types and
 leave others falling through to the default — coverage doesn't
 have to be exhaustive. With nothing registered, behaviour matches
-Phase 1 / 2.5. Downstream libraries should reference this constant
-rather than hard-coding the string ``'default'``.
+the vanilla Python runtime. Downstream libraries should reference
+this constant rather than hard-coding the string ``'default'``.
 
 **This is a wired seam, not a finished feature.** ``conveyant``
 itself ships no concrete second interpreter; the contract exists
@@ -255,7 +257,8 @@ class PrimitiveConfig:
     )
     # NOTE — NOT ENFORCED: see ``PrimitivePurity``. Today this
     # flag is queryable metadata only; it does not gate runtime
-    # behavior beyond what Phase 2.1 lift-out will consult.
+    # behaviour beyond what ``Map``'s lift-out optimisation
+    # consults.
     purity: PrimitivePurity = PrimitivePurity.STRICT
     meta: bool = False
 
@@ -457,8 +460,9 @@ class InstructionProtocol(Protocol):
 
         For composite nodes (``Conveyance``, ``Map``) this is the
         *least pure* purity among contained primitives, since the
-        composite is at least as mutable as its weakest link. ``2.1``
-        consults this to decide whether a step is safe to lift.
+        composite is at least as mutable as its weakest link. The
+        lift-out optimisation consults this to decide whether an
+        inner step is safe to reorganise.
         """
         ...
 
@@ -519,11 +523,12 @@ class Primitive:
     cfg: PrimitiveConfig = dataclasses.field(
         default_factory=PrimitiveConfig,
     )
-    # Phase 2.6 seam: alternative implementations keyed by
-    # interpreter name. Defaults to ``{}`` (no overrides) so the
-    # runtime falls through to ``fn`` for any interpreter — matching
-    # the Phase 1 behaviour. Register an entry via ``with_dispatch``
-    # rather than mutating the mapping directly.
+    # Interpreter-dispatch table: alternative implementations of
+    # ``fn`` keyed by interpreter name. Defaults to ``{}`` (no
+    # overrides) so the runtime falls through to ``fn`` for every
+    # interpreter. Register an entry via ``with_dispatch`` rather
+    # than mutating the mapping directly. See
+    # ``DEFAULT_INTERPRETER`` for the wider seam contract.
     dispatch: Mapping[str, Callable] = dataclasses.field(
         default_factory=dict,
     )
@@ -842,7 +847,7 @@ class Primitive:
         than poking ``prim.dispatch[key] = fn`` on a frozen
         dataclass, callers compose a new ``Primitive`` carrying the
         extended dispatch table. See ``DEFAULT_INTERPRETER`` for the
-        wider 2.6 contract.
+        wider seam contract.
         """
         return dataclasses.replace(
             self,
@@ -1038,7 +1043,7 @@ def apply_incomplete_handler(
 class State:
     schema: Mapping[str, Type]
     values: Mapping[str, Any]
-    # Phase 2.6 seam: interpreter-specific side data. The active
+    # Interpreter-dispatch table: interpreter-specific side data. The active
     # interpreter is read from ``context.get('interpreter',
     # DEFAULT_INTERPRETER)``; other entries (target device, active
     # tracer, ...) are interpreter-defined. Empty by default;
@@ -1091,6 +1096,23 @@ class State:
             },
             context=self.context,
         )
+
+    def project(
+        self, keys: Collection[str],
+    ) -> tuple[State, dict[str, Any]]:
+        """Split state into ``(state_minus_keys, projected_values)``.
+
+        Used by ``_run_no_update`` on ``Map`` / ``Reduce`` /
+        ``Conveyance`` to peel a node's declared outputs off the
+        post-run state so a wrapping node can intercept them. The
+        returned dict preserves only those entries of ``self.values``
+        whose key is in ``keys``; ``state_minus_keys`` is what
+        ``self.consume(keys)`` returns.
+        """
+        projected = {
+            k: v for k, v in self.values.items() if k in keys
+        }
+        return self.consume(projected.keys()), projected
 
     def prepare_instruction_material(
         self,
@@ -1780,7 +1802,7 @@ class Instruction:
                 f'param(s) {tuple(residuals)}. The result is '
                 f'correct, but the orchestration engine cannot '
                 f'see this iteration: lift-out and other '
-                f'optimizations will not apply. Wrap this '
+                f'optimisations will not apply. Wrap this '
                 f'instruction in '
                 f'``Map.over({suggest})`` '
                 f'to make the iteration explicit.'
@@ -1899,7 +1921,7 @@ class Map:
     cfg: MapConfig = dataclasses.field(
         default_factory=MapConfig,
     )
-    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # Interpreter-dispatch table: alternative ``run`` backends keyed by
     # interpreter name. Each entry has signature
     # ``Callable[[Map, State], State]``. Lets a JAX backend swap
     # the Python loop for ``vmap``, or lets a ``pydra`` backend
@@ -1981,7 +2003,7 @@ class Map:
     ) -> Map:
         """Register an interpreter backend and return a copy.
 
-        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        See ``DEFAULT_INTERPRETER`` for the wider seam contract.
         """
         return dataclasses.replace(
             self, dispatch={**self.dispatch, key: backend},
@@ -2019,7 +2041,7 @@ class Map:
     ) -> dict[str, Batch]:
         """Collect per-coord ``(coord_mapping, outputs)`` into Batches.
 
-        Public hook for ``dispatch`` backends (Phase 2.6) that want
+        Public hook for interpreter ``dispatch`` backends that want
         to plug in an alternative iteration strategy without
         reimplementing the output-assembly boilerplate. Each output
         key is keyed by the Map's outer dims for that key (resolved
@@ -2138,13 +2160,7 @@ class Map:
         through ``self.run`` so dispatch and lift-out semantics
         apply uniformly.
         """
-        new_state = self.run(state)
-        result = {
-            k: v
-            for k, v in new_state.values.items()
-            if k in self.signature.output_schema
-        }
-        return new_state.consume(result.keys()), result
+        return self.run(state).project(self.signature.output_schema)
 
 
 Reducer = Callable[[Sequence[Any]], Any]
@@ -2195,7 +2211,7 @@ class Reduce:
     cfg: ReduceConfig = dataclasses.field(
         default_factory=ReduceConfig,
     )
-    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # Interpreter-dispatch table: alternative ``run`` backends keyed by
     # interpreter name. Each entry has signature
     # ``Callable[[Reduce, State], State]``. Lets a JAX backend swap
     # the per-group Python loop for a fused reduction kernel.
@@ -2290,7 +2306,7 @@ class Reduce:
     ) -> 'Reduce':
         """Register an interpreter backend and return a copy.
 
-        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        See ``DEFAULT_INTERPRETER`` for the wider seam contract.
         """
         return dataclasses.replace(
             self, dispatch={**self.dispatch, key: backend},
@@ -2350,10 +2366,10 @@ class Reduce:
     ) -> dict[str, Any]:
         """Apply the reducer to each output, returning reduced values.
 
-        Public hook for ``dispatch`` backends (Phase 2.6) that handle
-        the inner's iteration themselves but want the standard
-        reducer-application semantics. Returns a dict suitable for
-        ``state.update`` or further composition.
+        Public hook for interpreter ``dispatch`` backends that
+        handle the inner's iteration themselves but want the
+        standard reducer-application semantics. Returns a dict
+        suitable for ``state.update`` or further composition.
         """
         return {
             k: self._reduce_one(v, self._collapsed_for(k), k)
@@ -2401,13 +2417,9 @@ class Reduce:
         """
         backend = self.dispatch.get(state.interpreter)
         if backend is not None:
-            new_state = backend(self, state)
-            result = {
-                k: v
-                for k, v in new_state.values.items()
-                if k in self.signature.output_schema
-            }
-            return new_state.consume(result.keys()), result
+            return backend(self, state).project(
+                self.signature.output_schema,
+            )
         state, outputs = self.inner._run_no_update(state)
         return state, self.reduce_outputs(outputs)
 
@@ -2520,17 +2532,17 @@ def compose_dims(
 def _node_label(inst: 'InstructionProtocol') -> str:
     """Human-readable label for an ``InstructionProtocol`` node.
 
-    Falls back through the structural shapes the substrate exposes:
-    ``Instruction`` carries a ``prim.name``; ``Map`` defers to its
-    inner instruction; ``Conveyance`` reports its ``name`` (or a
-    generic placeholder).
+    Walks the structural shapes the substrate exposes:
+    ``Instruction`` carries a ``prim.name``; ``Map`` and ``Reduce``
+    each wrap an inner that gets labelled recursively;
+    ``Conveyance`` reports its ``name`` (or a generic placeholder).
     """
-    prim = getattr(inst, 'prim', None)
-    if prim is not None:
-        return f'Instruction({prim.name})'
-    inner = getattr(inst, 'instruction', None)
-    if inner is not None:
-        return f'Map({_node_label(inner)})'
+    if isinstance(inst, Instruction):
+        return f'Instruction({inst.prim.name})'
+    if isinstance(inst, Map):
+        return f'Map({_node_label(inst.instruction)})'
+    if isinstance(inst, Reduce):
+        return f'Reduce({_node_label(inst.inner)})'
     if isinstance(inst, Conveyance):
         return inst.name or '<Conveyance>'
     return type(inst).__name__
@@ -2538,15 +2550,45 @@ def _node_label(inst: 'InstructionProtocol') -> str:
 
 def _instruction_doc(inst: 'InstructionProtocol') -> str | None:
     """Best-effort docstring for an ``InstructionProtocol`` node."""
-    prim = getattr(inst, 'prim', None)
-    if prim is not None:
-        return prim.fn.__doc__
-    inner = getattr(inst, 'instruction', None)
-    if inner is not None:
-        return _instruction_doc(inner)
+    if isinstance(inst, Instruction):
+        return inst.prim.fn.__doc__
+    if isinstance(inst, Map):
+        return _instruction_doc(inst.instruction)
+    if isinstance(inst, Reduce):
+        return _instruction_doc(inst.inner)
     if isinstance(inst, Conveyance):
         return inst.composed_doc() or None
     return None
+
+
+def _effective_reads(inst: 'InstructionProtocol') -> list[str]:
+    """State keys this node would read, preserving duplicates.
+
+    For an ``Instruction``, walks the wrapped primitive's
+    parameter list and applies its read-map so that two prim
+    parameters reading the *same* state key produce two entries
+    (e.g. ``a -> 'sum', b -> 'sum'`` reports ``['sum', 'sum']``).
+    The public signature collapses these into one parameter slot
+    because the external caller passes one value, but the summary
+    surface should show every read for diagnostic purposes.
+
+    For wrapping nodes (``Map``, ``Reduce``), recurses into the
+    inner. For a ``Conveyance`` step, falls back to the composed
+    signature parameters — duplicate-tracking across composition
+    isn't well-defined, and a reader who needs that detail can
+    call ``summary()`` on the nested conveyance directly.
+    """
+    if isinstance(inst, Instruction):
+        rmap = inst.argspec.prim_to_state_read
+        return [
+            rmap.get(p, p)
+            for p in inst.prim.signature.parameters
+        ]
+    if isinstance(inst, Map):
+        return _effective_reads(inst.instruction)
+    if isinstance(inst, Reduce):
+        return _effective_reads(inst.inner)
+    return list(_raw_signature_of(inst).parameters.keys())
 
 
 def _raw_signature_of(inst: 'InstructionProtocol') -> PrimitiveSignature:
@@ -2691,7 +2733,7 @@ class Conveyance:
     instructions: list[InstructionProtocol]
     returns: Sequence[str] | None = None
     name: str | None = None
-    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # Interpreter-dispatch table: alternative ``run`` backends keyed by
     # interpreter name. Each entry has signature
     # ``Callable[[Conveyance, State], State]``. Used to record
     # graph traces, dispatch to a workflow runner, etc.
@@ -2825,7 +2867,7 @@ class Conveyance:
     ) -> 'Conveyance':
         """Register an interpreter backend and return a copy.
 
-        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        See ``DEFAULT_INTERPRETER`` for the wider seam contract.
         """
         return dataclasses.replace(
             self, dispatch={**self.dispatch, key: backend},
@@ -2859,16 +2901,9 @@ class Conveyance:
     def _run_no_update(
         self, state: State,
     ) -> tuple[State, Mapping[str, Any]]:
-        state = self.run(state)
-        # Separate the returned values from state so that a wrapping
-        # Map can batch them into a new state.
-        result = {
-            k: v
-            for k, v in state.values.items()
-            if k in self.output_schema
-        }
-        state = state.consume(result.keys())
-        return state, result
+        # Project the conveyance's declared outputs off the post-run
+        # state so a wrapping Map can batch them into a new state.
+        return self.run(state).project(self.output_schema)
 
     def __call__(self, **params) -> Mapping[str, Any]:
         state = State(
@@ -2955,17 +2990,20 @@ class Conveyance:
     def summary(self) -> str:
         """Render the pipeline as a tabular diagnostic.
 
-        For each step, prints the index, a short label, the input
-        parameter names, the output schema keys, the dim spec, and
-        the consumed state keys. Indispensable when debugging a
-        long pipeline whose composition obscures the call graph.
+        For each step, prints the index, a short label, the
+        effective state-key reads (with duplicates preserved when
+        multiple prim parameters bind to the same state key), the
+        output schema keys, the consumed state keys, and the dim
+        spec. Nested ``Conveyance`` steps render only their label
+        and composed surface — call ``summary()`` on the nested
+        conveyance directly to see its per-step breakdown.
         """
         rows: list[tuple[str, str, str, str, str, str]] = [
             ('idx', 'step', 'reads', 'writes', 'consumes', 'dims'),
         ]
         for i, inst in enumerate(self.instructions):
             sig = _raw_signature_of(inst)
-            reads = ', '.join(sig.parameters.keys()) or '-'
+            reads = ', '.join(_effective_reads(inst)) or '-'
             writes = ', '.join(sig.output_schema.keys()) or '-'
             consumed = ', '.join(sorted(inst.consumes)) or '-'
             dims = repr(inst.dim_spec)
