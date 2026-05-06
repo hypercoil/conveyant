@@ -3,7 +3,6 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import warnings
-from collections import Counter
 from enum import Enum
 from functools import cached_property, reduce
 from itertools import cycle
@@ -12,8 +11,8 @@ from typing import (
     Callable,
     Collection,
     FrozenSet,
+    Iterable,
     Iterator,
-    List,
     Mapping,
     Protocol,
     Sequence,
@@ -198,6 +197,34 @@ class ImplicitBroadcastWarning(UserWarning):
     ``Map.over(*dims)`` recovers the introspection and lets the
     engine deduplicate work across coordinate iterations.
     """
+
+
+DEFAULT_INTERPRETER = 'default'
+"""Reserved key for the default (vanilla Python) interpreter.
+
+Phase 2.6 wires the multi-interpreter seam at three places:
+
+- ``Primitive.dispatch[key]`` — alternative implementations of the
+  wrapped function. Used to swap a numpy primitive for its JAX
+  counterpart, etc.
+- ``Map.dispatch[key]``, ``Reduce.dispatch[key]``,
+  ``Conveyance.dispatch[key]`` — alternative ``run`` backends for
+  the orchestration nodes themselves. This is what lets a JAX
+  backend replace ``Map``'s Python ``for`` loop with ``jax.vmap``,
+  or lets a ``pydra`` backend emit a single ``MapNode`` rather
+  than unrolling.
+- ``State.context['interpreter']`` selects which key to consult.
+
+A given backend may register entries on *some* node types and
+leave others falling through to the default — coverage doesn't
+have to be exhaustive. With nothing registered, behaviour matches
+Phase 1 / 2.5. Downstream libraries should reference this constant
+rather than hard-coding the string ``'default'``.
+
+**This is a wired seam, not a finished feature.** ``conveyant``
+itself ships no concrete second interpreter; the contract exists
+so that adding one is non-disruptive.
+"""
 
 
 class LiftBlockedWarning(UserWarning):
@@ -491,6 +518,14 @@ class Primitive:
     )
     cfg: PrimitiveConfig = dataclasses.field(
         default_factory=PrimitiveConfig,
+    )
+    # Phase 2.6 seam: alternative implementations keyed by
+    # interpreter name. Defaults to ``{}`` (no overrides) so the
+    # runtime falls through to ``fn`` for any interpreter — matching
+    # the Phase 1 behaviour. Register an entry via ``with_dispatch``
+    # rather than mutating the mapping directly.
+    dispatch: Mapping[str, Callable] = dataclasses.field(
+        default_factory=dict,
     )
 
     def __post_init__(
@@ -798,7 +833,31 @@ class Primitive:
             argspec=arg_spec,
         )
 
+    def with_dispatch(
+        self, key: str, fn: Callable,
+    ) -> Primitive:
+        """Register a dispatch entry under ``key`` and return a copy.
+
+        ``conveyant`` is mutation-free at the API surface; rather
+        than poking ``prim.dispatch[key] = fn`` on a frozen
+        dataclass, callers compose a new ``Primitive`` carrying the
+        extended dispatch table. See ``DEFAULT_INTERPRETER`` for the
+        wider 2.6 contract.
+        """
+        return dataclasses.replace(
+            self,
+            dispatch={**self.dispatch, key: fn},
+            output_spec=self.output_schema,
+        )
+
     def __call__(self, **params):
+        # ``__interpreter__`` is a reserved keyword threaded by
+        # ``Instruction`` from ``state.context``. Pop it before
+        # parameter resolution so it cannot collide with a user arg.
+        interpreter = params.pop(
+            '__interpreter__', DEFAULT_INTERPRETER,
+        )
+        fn = self.dispatch.get(interpreter, self.fn)
         valid_params, extra_params, variadic_pos_group, variadic_kw_group = (
             self.separate_params(
                 valid=inspect.signature(self.fn).parameters,
@@ -812,8 +871,7 @@ class Primitive:
                     f"Primitive {self.name} has unused parameters: "
                     f"{extra_params.keys()}"
                 )
-        # bound_params = self.signature.bind(**valid_params).apply_defaults()
-        out = self.fn(
+        out = fn(
             *variadic_pos_group,
             **valid_params,
             **variadic_kw_group,
@@ -980,10 +1038,34 @@ def apply_incomplete_handler(
 class State:
     schema: Mapping[str, Type]
     values: Mapping[str, Any]
+    # Phase 2.6 seam: interpreter-specific side data. The active
+    # interpreter is read from ``context.get('interpreter',
+    # DEFAULT_INTERPRETER)``; other entries (target device, active
+    # tracer, ...) are interpreter-defined. Empty by default;
+    # preserved across ``update`` / ``consume`` / ``slice``.
+    context: Mapping[str, Any] = dataclasses.field(
+        default_factory=dict,
+    )
 
     @classmethod
     def empty(cls) -> State:
         return cls(schema={}, values={})
+
+    @property
+    def interpreter(self) -> str:
+        """Active interpreter name (default ``'default'``)."""
+        return self.context.get('interpreter', DEFAULT_INTERPRETER)
+
+    def with_context(self, **entries: Any) -> State:
+        """Return a copy of this state with ``context`` updated.
+
+        Convenience for substrate libraries that want to set the
+        interpreter or other side data without rebuilding values /
+        schema. ``with_context(interpreter='jax')`` switches the
+        active interpreter for downstream nodes.
+        """
+        merged = {**self.context, **entries}
+        return dataclasses.replace(self, context=merged)
 
     def update(
         self,
@@ -992,15 +1074,22 @@ class State:
     ) -> State:
         values = {**self.values, **values}
         schema = {**self.schema, **(schema or {})}
-        return State(schema=schema, values=values)
+        return State(
+            schema=schema, values=values, context=self.context,
+        )
 
     def consume(
         self,
         keys: Collection[str],
     ) -> State:
         return State(
-            values={k: v for k, v in self.values.items() if k not in keys},
-            schema={k: v for k, v in self.schema.items() if k not in keys},
+            values={
+                k: v for k, v in self.values.items() if k not in keys
+            },
+            schema={
+                k: v for k, v in self.schema.items() if k not in keys
+            },
+            context=self.context,
         )
 
     def prepare_instruction_material(
@@ -1078,7 +1167,9 @@ class State:
                 values[k] = dims[k]
             else:
                 values[k] = v
-        return State(schema=self.schema, values=values)
+        return State(
+            schema=self.schema, values=values, context=self.context,
+        )
 
     @staticmethod
     def weave(
@@ -1642,6 +1733,7 @@ class Instruction:
         a ``Map`` whose iteration dims it doesn't itself declare.
         """
         material = state.prepare_instruction_material(self)
+        material['__interpreter__'] = state.interpreter
         residuals = self._residual_batch_dims(material)
         if not residuals:
             state = state.consume(self.consumes)
@@ -1797,12 +1889,24 @@ class Instruction:
         return wrapped
 
 
+MapBackend = Callable[['Map', 'State'], 'State']
+
+
 @dataclasses.dataclass(frozen=True)
 class Map:
     instruction: InstructionProtocol
     spec: DimSpec
     cfg: MapConfig = dataclasses.field(
         default_factory=MapConfig,
+    )
+    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # interpreter name. Each entry has signature
+    # ``Callable[[Map, State], State]``. Lets a JAX backend swap
+    # the Python loop for ``vmap``, or lets a ``pydra`` backend
+    # emit a single ``MapNode``. Empty by default — falls through
+    # to lift-out + Python iteration.
+    dispatch: Mapping[str, MapBackend] = dataclasses.field(
+        default_factory=dict,
     )
 
     @classmethod
@@ -1872,6 +1976,17 @@ class Map:
         cfg = MapConfig(**params)
         return dataclasses.replace(self, cfg=cfg)
 
+    def with_dispatch(
+        self, key: str, backend: MapBackend,
+    ) -> Map:
+        """Register an interpreter backend and return a copy.
+
+        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        """
+        return dataclasses.replace(
+            self, dispatch={**self.dispatch, key: backend},
+        )
+
     @cached_property
     def _lifted(self) -> 'InstructionProtocol':
         """Cached lift-out rewrite.
@@ -1885,44 +2000,39 @@ class Map:
         """
         return lift_out(self)
 
-    def run(self, state: State) -> State:
-        """Iterate ``self.spec`` over ``state``; collect a Batch.
+    def _outer_dims_for(self, k: str) -> tuple[str, ...]:
+        """State-side parameter names spanning output ``k``.
 
-        For each outer coordinate, dispatches the inner instruction
-        on the sliced state. If the inner returns a scalar, the
-        outer coordinate alone keys the result. If the inner returns
-        a ``Batch`` (because the inner is itself a Map, or because
-        ``Instruction._run_no_update`` auto-broadcast over residual
-        Batch inputs), the inner's coord-value pairs are flattened
-        into the outer accumulator with combined coordinates.
-        Output Batch ``dims`` are state-side parameter names: the
-        outer's spanning params (resolved via ``DimSpec`` from the
-        output's declared dim names) plus any residual dims carried
-        by the inner output.
-
-        When the inner is a ``Conveyance`` and every step is
-        ``STRICT``, dispatches through ``self._lifted`` so each step
-        runs over the minimal outer sub-spec it actually depends on.
+        Resolved via ``self.spec``'s output dim declaration, or ``()``
+        if ``k`` isn't declared (e.g., an inner-only output that the
+        Map didn't pre-register).
         """
-        if self._lifted is not self:
-            return self._lifted.run(state)
+        if k not in self.spec.outputs.dims:
+            return ()
+        return self.spec.infer_spanning_params(k)
 
-        def _outer_dims(k: str) -> tuple[str, ...]:
-            if k not in self.spec.outputs.dims:
-                return ()
-            return self.spec.infer_spanning_params(k)
+    def assemble_outputs(
+        self,
+        per_coord: Iterable[
+            tuple[Mapping[str, Any], Mapping[str, Any]]
+        ],
+    ) -> dict[str, Batch]:
+        """Collect per-coord ``(coord_mapping, outputs)`` into Batches.
 
+        Public hook for ``dispatch`` backends (Phase 2.6) that want
+        to plug in an alternative iteration strategy without
+        reimplementing the output-assembly boilerplate. Each output
+        key is keyed by the Map's outer dims for that key (resolved
+        via ``self.spec``) plus any residual dims carried by Batches
+        the inner returned (auto-broadcast / inner-Map outputs).
+        """
         out_per_key: dict[str, dict[tuple[Any, ...], Any]] = {
             k: {} for k in self.signature.output_schema
         }
         out_dim_per_key: dict[str, tuple[str, ...]] = {}
-        for coords_mapping, slc in state.cursor(
-            map_spec=self.spec,
-            map_config=self.cfg,
-        ):
-            _, out = self.instruction._run_no_update(slc)
+        for coords_mapping, out in per_coord:
             for k, v in out.items():
-                outer = _outer_dims(k)
+                outer = self._outer_dims_for(k)
                 if isinstance(v, Batch):
                     extra = tuple(
                         d for d in v.dims if d not in outer
@@ -1930,7 +2040,7 @@ class Map:
                     full = outer + extra
                     out_dim_per_key.setdefault(k, full)
                     for inner_coord, inner_val in zip(
-                        v.coords, v.values
+                        v.coords, v.values,
                     ):
                         inner_map = dict(zip(v.dims, inner_coord))
                         full_coord = tuple(
@@ -1946,20 +2056,76 @@ class Map:
                         coords_mapping[d] for d in outer
                     )
                     out_per_key[k][full_coord] = v
-        state = state.consume(self.instruction.consumes)
-        update = {
+        return {
             k: Batch(
-                dims=out_dim_per_key.get(k, _outer_dims(k)),
+                dims=out_dim_per_key.get(
+                    k, self._outer_dims_for(k),
+                ),
                 coords=list(out_per_key[k].keys()),
                 values=list(out_per_key[k].values()),
             )
             for k in out_per_key
         }
-        state = state.update(
-            update,
-            schema=self.signature.output_schema,
+
+    def finalize_state(
+        self, state: State, update: Mapping[str, Any],
+    ) -> State:
+        """Consume the inner's read keys and merge ``update``.
+
+        Public hook for ``dispatch`` backends. The default ``run``
+        ends with this; backends that produce ``update`` directly
+        (e.g., ``jax.vmap`` returning whole arrays) call this rather
+        than rebuild the consume-and-update tail by hand.
+        """
+        return state.consume(self.instruction.consumes).update(
+            update, schema=self.signature.output_schema,
         )
-        return state
+
+    def default_run(self, state: State) -> State:
+        """The default Python iteration body of ``run``.
+
+        Backends that want to override only the iteration strategy
+        (concurrency, multiprocessing) can call this to fall back
+        to the vanilla runtime. Distinct from ``run`` itself, which
+        consults ``self.dispatch`` and the lift-out rewrite first.
+        """
+        per_coord: list[
+            tuple[Mapping[str, Any], Mapping[str, Any]]
+        ] = []
+        for coords_mapping, slc in state.cursor(
+            map_spec=self.spec, map_config=self.cfg,
+        ):
+            _, out = self.instruction._run_no_update(slc)
+            per_coord.append((coords_mapping, out))
+        update = self.assemble_outputs(per_coord)
+        return self.finalize_state(state, update)
+
+    def run(self, state: State) -> State:
+        """Iterate ``self.spec`` over ``state``; collect a Batch.
+
+        Resolution order:
+
+        1. ``self.dispatch[state.interpreter]`` — if registered, it
+           takes the full ``(self, state) -> state`` contract.
+           Backends opting into lift-out call ``lift_out(self).run``
+           themselves; the dispatch hook deliberately bypasses lift
+           so JAX-vmap and pydra-MapNode see the unlifted shape.
+        2. ``self._lifted`` — if lift-out applies, dispatch through
+           the lifted Conveyance so each step iterates only its
+           minimal outer sub-spec.
+        3. ``self.default_run`` — the standard Python loop body.
+
+        For each outer coordinate, the default body runs the inner
+        instruction on the sliced state. ``Batch`` returns are
+        flattened into the outer accumulator with combined
+        coordinates; scalars key by the outer coord alone.
+        """
+        backend = self.dispatch.get(state.interpreter)
+        if backend is not None:
+            return backend(self, state)
+        if self._lifted is not self:
+            return self._lifted.run(state)
+        return self.default_run(state)
 
     def _run_no_update(
         self, state: State,
@@ -1968,11 +2134,10 @@ class Map:
 
         Mirrors ``Conveyance._run_no_update`` so that a wrapping
         node (``Reduce``, another ``Map``, ...) can intercept the
-        Map's output Batches before they land in state. Dispatches
-        through the lift-out rewrite the same way ``run`` does.
+        Map's output Batches before they land in state. Routes
+        through ``self.run`` so dispatch and lift-out semantics
+        apply uniformly.
         """
-        if self._lifted is not self:
-            return self._lifted._run_no_update(state)
         new_state = self.run(state)
         result = {
             k: v
@@ -1983,6 +2148,8 @@ class Map:
 
 
 Reducer = Callable[[Sequence[Any]], Any]
+ReduceBackend = Callable[['Reduce', 'State'], 'State']
+ConveyanceBackend = Callable[['Conveyance', 'State'], 'State']
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2027,6 +2194,13 @@ class Reduce:
     reducer: Reducer | Mapping[str, Reducer]
     cfg: ReduceConfig = dataclasses.field(
         default_factory=ReduceConfig,
+    )
+    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # interpreter name. Each entry has signature
+    # ``Callable[[Reduce, State], State]``. Lets a JAX backend swap
+    # the per-group Python loop for a fused reduction kernel.
+    dispatch: Mapping[str, 'ReduceBackend'] = dataclasses.field(
+        default_factory=dict,
     )
 
     @classmethod
@@ -2111,6 +2285,17 @@ class Reduce:
         cfg = ReduceConfig(**params)
         return dataclasses.replace(self, cfg=cfg)
 
+    def with_dispatch(
+        self, key: str, backend: 'ReduceBackend',
+    ) -> 'Reduce':
+        """Register an interpreter backend and return a copy.
+
+        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        """
+        return dataclasses.replace(
+            self, dispatch={**self.dispatch, key: backend},
+        )
+
     def _reducer_for(self, key: str) -> Reducer:
         if isinstance(self.reducer, Mapping):
             try:
@@ -2160,23 +2345,71 @@ class Reduce:
             values=new_values,
         )
 
+    def reduce_outputs(
+        self, outputs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Apply the reducer to each output, returning reduced values.
+
+        Public hook for ``dispatch`` backends (Phase 2.6) that handle
+        the inner's iteration themselves but want the standard
+        reducer-application semantics. Returns a dict suitable for
+        ``state.update`` or further composition.
+        """
+        return {
+            k: self._reduce_one(v, self._collapsed_for(k), k)
+            for k, v in outputs.items()
+        }
+
+    def default_run(self, state: State) -> State:
+        """The default body of ``run``: inner ``+`` per-key reduction.
+
+        Backends that want to override only the reduction kernel
+        (e.g., a JAX fused reduction) call this to fall back to the
+        vanilla runtime.
+        """
+        state, outputs = self.inner._run_no_update(state)
+        reduced = self.reduce_outputs(outputs)
+        return state.update(
+            reduced, schema=self.signature.output_schema,
+        )
+
+    def run(self, state: State) -> State:
+        """Reduce the inner's outputs along ``self.spec``-declared dims.
+
+        Resolution order:
+
+        1. ``self.dispatch[state.interpreter]`` — if registered, the
+           full ``(self, state) -> state`` contract is handed off.
+        2. ``self.default_run`` — run the inner via
+           ``inner._run_no_update``, apply ``reduce_outputs``, merge
+           back into state.
+        """
+        backend = self.dispatch.get(state.interpreter)
+        if backend is not None:
+            return backend(self, state)
+        return self.default_run(state)
+
     def _run_no_update(
         self, state: State,
     ) -> tuple[State, Mapping[str, Any]]:
-        state, outputs = self.inner._run_no_update(state)
-        reduced: dict[str, Any] = {}
-        for k, v in outputs.items():
-            reduced[k] = self._reduce_one(
-                v, self._collapsed_for(k), k,
-            )
-        return state, reduced
+        """Run and return ``(state_minus_outputs, reduced_outputs)``.
 
-    def run(self, state: State) -> State:
-        state, reduced = self._run_no_update(state)
-        return state.update(
-            reduced,
-            schema=self.signature.output_schema,
-        )
+        Routes through ``self.run`` so ``dispatch`` semantics apply
+        uniformly. The default path computes reduced outputs without
+        touching state; the dispatch path produces a full state and
+        we project the output keys back out.
+        """
+        backend = self.dispatch.get(state.interpreter)
+        if backend is not None:
+            new_state = backend(self, state)
+            result = {
+                k: v
+                for k, v in new_state.values.items()
+                if k in self.signature.output_schema
+            }
+            return new_state.consume(result.keys()), result
+        state, outputs = self.inner._run_no_update(state)
+        return state, self.reduce_outputs(outputs)
 
     def __repr__(self) -> str:
         return f'Reduce({_node_label(self.inner)})'
@@ -2458,6 +2691,13 @@ class Conveyance:
     instructions: list[InstructionProtocol]
     returns: Sequence[str] | None = None
     name: str | None = None
+    # Phase 2.6 seam: alternative ``run`` backends keyed by
+    # interpreter name. Each entry has signature
+    # ``Callable[[Conveyance, State], State]``. Used to record
+    # graph traces, dispatch to a workflow runner, etc.
+    dispatch: Mapping[str, 'ConveyanceBackend'] = dataclasses.field(
+        default_factory=dict,
+    )
 
     def __post_init__(self) -> None:
         # Splice composed docstring onto the instance so introspection
@@ -2506,7 +2746,7 @@ class Conveyance:
     def dim_spec(self) -> DimSpec:
         if not self.instructions:
             return DimSpec.empty()
-            
+
         d_spec = self.instructions[0].dim_spec
         for instruction in self.instructions[1:]:
             d_spec = compose_dims(
@@ -2517,7 +2757,7 @@ class Conveyance:
             )
         # TODO: Handle self.returns filtering for dims?
         # If we hide return values, we technically hide their dimensions too?
-        # For now, let's leave them visible in dim_spec for debugging, 
+        # For now, let's leave them visible in dim_spec for debugging,
         # or filter them if desired. Logic suggests filtering.
         if self.returns is not None:
              output_dims = {
@@ -2580,14 +2820,47 @@ class Conveyance:
                 worst = p
         return worst
 
-    def run(self, state: State) -> State:
+    def with_dispatch(
+        self, key: str, backend: 'ConveyanceBackend',
+    ) -> 'Conveyance':
+        """Register an interpreter backend and return a copy.
+
+        See ``DEFAULT_INTERPRETER`` for the wider 2.6 contract.
+        """
+        return dataclasses.replace(
+            self, dispatch={**self.dispatch, key: backend},
+        )
+
+    def default_run(self, state: State) -> State:
+        """Sequential composition over ``self.instructions``.
+
+        Backends that want to override only orchestration semantics
+        (e.g., recording a trace, scheduling on a remote worker)
+        can call this to fall back to the vanilla runtime.
+        """
         for instruction in self.instructions:
             state = instruction.run(state)
         return state
 
-    def _run_no_update(self, state: State) -> tuple[State, Mapping[str, Any]]:
+    def run(self, state: State) -> State:
+        """Run each instruction in sequence.
+
+        Resolution order:
+
+        1. ``self.dispatch[state.interpreter]`` — if registered, the
+           full ``(self, state) -> state`` contract is handed off.
+        2. ``self.default_run`` — sequential Python composition.
+        """
+        backend = self.dispatch.get(state.interpreter)
+        if backend is not None:
+            return backend(self, state)
+        return self.default_run(state)
+
+    def _run_no_update(
+        self, state: State,
+    ) -> tuple[State, Mapping[str, Any]]:
         state = self.run(state)
-        # Separate out the returned values from the state so that a wrapping
+        # Separate the returned values from state so that a wrapping
         # Map can batch them into a new state.
         result = {
             k: v
