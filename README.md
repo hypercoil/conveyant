@@ -1,66 +1,83 @@
 # `conveyant`
 
-An introspectable, instruction-graph compositional engine for Python.
-Zero non-stdlib runtime dependencies.
-
-`conveyant` is a substrate for libraries that compose pure-ish
-callables into pipelines whose signatures, batching contracts, and
-named dimensional structure are all derivable by static
-inspection of the graph rather than hidden inside opaque closures.
-It is the foundation for [`hyve`](https://github.com/hypercoil/hyve)
-(compositional visualisation) and `entense` (tensor-based workflow
+A stdlib-only substrate for instruction-graph pipelines with a
+named-dim algebra and inspectable orchestration nodes. Intended as
+the foundation for [`hyve`](https://github.com/hypercoil/hyve)
+(compositional visualisation) and `entense` (tensor-workflow
 assembly).
 
-## Core abstractions
+## Highlights
 
-- **`Primitive(fn, output_spec, dim_spec, cfg)`** — a frozen wrapper
-  around one callable. Holds an `inspect.Signature`, an
-  `output_schema`, and a `DimSpec`.
-- **`ArgumentSpec`** — pure rebinding metadata: maps prim arg names
-  to state keys, supplies static defaults, declares consumed keys.
-- **`Instruction(prim, argspec)`** — the bound, executable atom.
-- **`Conveyance(steps, returns=None)`** — sequence of
-  `InstructionProtocol` nodes; itself an `InstructionProtocol`. Its
-  signature and dim spec derive by left-to-right reduction over the
-  steps.
-- **`Map(inner, spec, cfg)`** — wraps any `InstructionProtocol`,
-  iterating over named dimensions. Its dim spec is a *structural
-  embedding* of the inner's into the outer iteration.
-- **`State(schema, values)`** — frozen view over `dict[str, Any |
-  Batch]`.
-- **`Batch(dims, coords, values)`** — addressable named-tensor
-  primitive. `slice(...)` returns the residual `Batch` for partial
-  index, the scalar value for full index.
-- **`DimSpec(inputs, outputs)`** — pair of `NamedDimensions`. Two
-  algebraic operators: `compose_dims` for sequential composition
-  (Conveyance) and `embed_dims` for structural embedding (Map). De
-  novo output dims are permitted.
+- **Named-dim algebra** over arbitrary Python values — pipelines
+  iterate `subject × run × parcellation × ...` via natural-outer-
+  join, not nested `for` loops. `compose_dims`, `embed_dims`,
+  and `collapse_dims` are pure, frozen-input/frozen-output.
+- **Frozen, traversable trees.** Every node — `Primitive`,
+  `Instruction`, `Conveyance`, `Map`, `Reduce` — is a frozen
+  dataclass with derivable `signature`, `dim_spec`, `consumes`,
+  and `purity`. `pipe.summary()` prints the shape.
+- **Lift-out for free.** When a `Map` wraps a `Conveyance`, the
+  engine partitions the inner steps into per-step minimal
+  iteration sub-spaces. No call-site change.
+- **Interpreter seams.** `Primitive`, `Map`, `Reduce`, and
+  `Conveyance` each carry a `dispatch` table. Register a JAX,
+  pydra, threadpool, or remote-worker backend under a key; select
+  via `state.with_context(interpreter=key)`. Coverage doesn't
+  have to be exhaustive.
+- **No runtime dependencies.** One file of pure Python on the
+  standard library.
 
-## Quick example
+## Quick taste
 
 ```python
-from typing import Sequence
-from conveyant import (
-    Primitive, Map, Conveyance, NamedDimensions as Dims,
-)
+from conveyant import Conveyance, Map, Primitive
 
 def adder(a: int, b: int) -> int:
     return a + b
 
 p = Primitive(adder, output_spec=('sum',))
 i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
-
-# Map across a single dim — `in_a` is now declared `Sequence[int]`
-# in the resulting signature, with __dim_spec__ available as a
-# sidecar for richer introspection.
 m = Map.over('in_a', 'in_b')(i)
-result = Conveyance([m], returns=('sum',))(in_a=[1, 2, 3], in_b=10)
-# result['sum'] is a Batch over (in_a, in_b).
+pipe = Conveyance([m], returns=('sum',), name='grid-add')
+
+result = pipe(in_a=[1, 2, 3], in_b=[10, 20])
+result['sum'].map['in_a', 'in_b']
+# {(1, 10): 11, (1, 20): 21, (2, 10): 12, ...}
 ```
 
-## Status
+## Documentation
 
-The codebase is currently being reworked from an opaque-closure
-design to the abstractions above. See `IMPLEMENTATION_PLAN.md`
-during Phase 1; consult `DESIGN_LIFT_OUT.md` for the lift-out
-optimization deferred from Phase 1.3.
+The full documentation lives under `docs/` and is rendered with
+[Quarto](https://quarto.org/) +
+[`great-docs`](https://github.com/posit-dev/great-docs). The
+diataxis layout is:
+
+- **Tutorials** — `docs/tutorials/`. Start with [getting
+  started](docs/tutorials/getting-started.qmd).
+- **How-to guides** — `docs/how-to/`. Recipes for composition,
+  Map/Reduce, `StateLens`, registering interpreter backends.
+- **Reference** — auto-generated from docstrings by `great-docs`.
+- **Explanation** — `docs/explanation/`. Design rationale, dim
+  algebra, lift-out, purity model.
+
+To build locally:
+
+```bash
+pip install great-docs
+cd docs && great-docs preview
+```
+
+## Constraints
+
+- Zero non-stdlib runtime dependencies.
+- Frozen value types throughout; every "modification" returns a
+  new instance.
+- `typing.Protocol` for the executable surface.
+- `blue` style; 79-char line length. CI uses `ruff check`.
+
+## Contributing
+
+The test suite at `tests/test_core.py` is the canonical surface;
+every public method has a test covering its contract. Run with
+`pytest tests/test_core.py`. See `AGENTS.md` for a guide aimed at
+agents (and humans) navigating the repo.
