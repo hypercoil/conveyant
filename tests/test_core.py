@@ -17,6 +17,9 @@ from conveyant.core import (
     Conveyance,
     State,
     Map,
+    Reduce,
+    ReduceConfig,
+    collapse_dims,
     compose_signature,
     compose_dims,
     embed_dims,
@@ -1138,3 +1141,611 @@ def test_conveyance_name_default():
     c2 = Conveyance([Instruction(p)], name='c2')
     assert c1.name is None
     assert c2.name == 'c2'
+
+
+# --- Phase 2.3: primitive purity ---
+
+
+from conveyant.core import PrimitivePurity
+
+
+def test_purity_default_strict():
+    """A ``Primitive`` is ``STRICT`` by default."""
+    p = Primitive(adder, output_spec=('sum',))
+    assert p.purity is PrimitivePurity.STRICT
+    inst = Instruction(p)
+    assert inst.purity is PrimitivePurity.STRICT
+
+
+def test_purity_configure_propagates():
+    """Configured purity reaches Instruction and Map."""
+    p = Primitive(adder, output_spec=('sum',))
+    p_ref = p.configure(purity=PrimitivePurity.REF)
+    assert p_ref.purity is PrimitivePurity.REF
+    inst = p_ref.bind(__read_map__={'a': 'in_a'})
+    assert inst.purity is PrimitivePurity.REF
+    m = Map.over('in_a')(inst)
+    assert m.purity is PrimitivePurity.REF
+
+
+def test_purity_conveyance_is_least_strict():
+    """``Conveyance.purity`` reports the weakest sub-step's purity."""
+    p_strict = Primitive(adder, output_spec=('sum_a',))
+    p_mut = Primitive(adder, output_spec=('sum_b',)).configure(
+        purity=PrimitivePurity.MUTATING,
+    )
+    p_ref = Primitive(adder, output_spec=('sum_c',)).configure(
+        purity=PrimitivePurity.REF,
+    )
+    c1 = Conveyance([
+        Instruction(p_strict),
+        Instruction(p_ref),
+    ])
+    assert c1.purity is PrimitivePurity.REF
+    c2 = Conveyance([
+        Instruction(p_strict),
+        Instruction(p_ref),
+        Instruction(p_mut),
+    ])
+    assert c2.purity is PrimitivePurity.MUTATING
+    c3 = Conveyance([Instruction(p_strict)])
+    assert c3.purity is PrimitivePurity.STRICT
+
+
+def test_purity_empty_conveyance_is_strict():
+    """An empty conveyance defaults to STRICT (no steps to weaken it)."""
+    c = Conveyance([])
+    assert c.purity is PrimitivePurity.STRICT
+
+
+# --- Phase 2.4: substrate DX seams ---
+
+
+from conveyant.core import StateLens
+
+
+def test_with_pre_prepends_steps():
+    """``with_pre`` prepends to ``self.instructions``."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    base = Conveyance([i2], returns=('doubled',))
+    extended = base.with_pre(i1)
+    res = extended(in_a=10, in_b=5)
+    assert res == {'doubled': 30}
+    assert len(extended.instructions) == 2
+    assert extended.returns == ('doubled',)
+
+
+def test_with_post_appends_steps():
+    """``with_post`` appends to ``self.instructions``."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    base = Conveyance([i1], returns=('sum',))
+    extended = base.with_post(i2)
+    # ``returns`` preserved by default — still ``sum``.
+    res = extended(in_a=10, in_b=5)
+    assert res == {'sum': 15}
+
+
+def test_with_post_overrides_returns():
+    """``with_post(..., returns=...)`` redirects the public surface."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    base = Conveyance([i1], returns=('sum',))
+    extended = base.with_post(i2, returns=('doubled',))
+    res = extended(in_a=10, in_b=5)
+    assert res == {'doubled': 30}
+
+
+def test_with_post_returns_none_clears_filter():
+    """``with_post(..., returns=None)`` exposes every state key."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    base = Conveyance([i1], returns=('sum',))
+    extended = base.with_post(returns=None)
+    res = extended(in_a=10, in_b=5)
+    # ``in_a``, ``in_b``, and ``sum`` all visible.
+    assert 'sum' in res and 'in_a' in res and 'in_b' in res
+
+
+def test_with_pre_overrides_returns():
+    """``with_pre(..., returns=...)`` redirects the public surface."""
+    p1 = Primitive(adder, output_spec=('sum',))
+    i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    p2 = Primitive(adder, output_spec=('doubled',))
+    i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+    base = Conveyance([i2], returns=('doubled',))
+    extended = base.with_pre(i1, returns=('sum',))
+    res = extended(in_a=10, in_b=5)
+    assert res == {'sum': 15}
+
+
+def test_state_lens_attribute_access():
+    """``StateLens`` exposes ``state.values`` as attributes."""
+    state = State(
+        schema={'plotter': str, 'colormap': str},
+        values={'plotter': 'p', 'colormap': 'viridis'},
+    )
+    lens = StateLens(state)
+    assert lens.plotter == 'p'
+    assert lens.colormap == 'viridis'
+
+
+def test_state_lens_missing_key_raises():
+    """Missing keys raise AttributeError naming the available set."""
+    state = State(schema={'a': int}, values={'a': 1})
+    lens = StateLens(state)
+    with pytest.raises(AttributeError, match='available'):
+        lens.missing
+
+
+def test_state_lens_is_read_only():
+    """Assigning to a lens raises rather than mutating state."""
+    state = State(schema={'a': int}, values={'a': 1})
+    lens = StateLens(state)
+    with pytest.raises(AttributeError):
+        lens.a = 99
+
+
+def test_state_lens_contains():
+    """``in lens`` is a key check against state.values."""
+    state = State(schema={'a': int}, values={'a': 1})
+    lens = StateLens(state)
+    assert 'a' in lens
+    assert 'b' not in lens
+
+
+def test_state_lens_subclass_annotations_advisory():
+    """Subclass annotations are advisory; lens lookup is dynamic."""
+
+    class HyveLens(StateLens):
+        plotter: str  # noqa: F841 — declarative
+
+    state = State(schema={'plotter': str}, values={'plotter': 'p'})
+    lens = HyveLens(state)
+    assert lens.plotter == 'p'
+
+
+def test_state_lens_workflow_with_mutable_backend():
+    """Integration: a ``StateLens`` subclass exposes a mutable
+    rendering backend that a ``Conveyance`` configures step-by-step.
+
+    Mirrors the substrate use case ``StateLens`` was designed for:
+    a single shared object (here a mock plotter) is constructed,
+    layered, and rendered across multiple primitives, and a typed
+    lens reads its final state. ``purity=REF`` is annotated on the
+    mutating steps so the eventual lift-out optimization will skip
+    them — see the bold note on ``PrimitivePurity``: the flag is
+    metadata-only today and does not change runtime behavior.
+    """
+
+    class MockPlotter:
+        def __init__(self) -> None:
+            self.layers: list[str] = []
+            self.color: str | None = None
+
+        def add_layer(self, name: str) -> None:
+            self.layers.append(name)
+
+        def set_color(self, color: str) -> None:
+            self.color = color
+
+    class PlotLens(StateLens):
+        plotter: MockPlotter
+        title: str
+
+    def open_plot() -> MockPlotter:
+        """Initialize a fresh plotter."""
+        return MockPlotter()
+
+    def add_layer(
+        plotter: MockPlotter, layer: str
+    ) -> MockPlotter:
+        """Add a named layer to ``plotter`` in-place."""
+        plotter.add_layer(layer)
+        return plotter
+
+    def render(
+        plotter: MockPlotter, color: str
+    ) -> MockPlotter:
+        """Set the colormap on ``plotter`` in-place."""
+        plotter.set_color(color)
+        return plotter
+
+    p_open = Primitive(open_plot, output_spec=('plotter',))
+    p_layer = Primitive(
+        add_layer, output_spec=('plotter',),
+    ).configure(purity=PrimitivePurity.REF)
+    p_render = Primitive(
+        render, output_spec=('plotter',),
+    ).configure(purity=PrimitivePurity.REF)
+
+    pipeline = Conveyance(
+        [
+            Instruction(p_open),
+            p_layer.bind(layer='anatomy'),
+            p_layer.bind(layer='bold'),
+            p_render.bind(color='viridis'),
+        ],
+        returns=('plotter', 'title'),
+        name='render-pipeline',
+    )
+
+    # Pipeline-level purity reflects the weakest step.
+    assert pipeline.purity is PrimitivePurity.REF
+
+    result = pipeline(title='demo')
+    # The lens gives typed attribute access to the run output.
+    final = State(
+        schema={'plotter': MockPlotter, 'title': str},
+        values=result,
+    )
+    lens = PlotLens(final)
+    assert isinstance(lens.plotter, MockPlotter)
+    assert lens.plotter.layers == ['anatomy', 'bold']
+    assert lens.plotter.color == 'viridis'
+    assert lens.title == 'demo'
+    # Read-only contract holds even when the backend is mutable —
+    # the lens exposes existing keys, it does not rebind them.
+    with pytest.raises(AttributeError):
+        lens.plotter = MockPlotter()
+
+
+def test_conveyance_composed_doc_includes_steps():
+    """``composed_doc()`` walks sub-instructions and harvests docs."""
+
+    def step_a(x: int) -> int:
+        """First step: increment."""
+        return x + 1
+
+    def step_b(x: int) -> int:
+        """Second step: double."""
+        return x * 2
+
+    p_a = Primitive(step_a, output_spec=('y',))
+    p_b = Primitive(step_b, output_spec=('z',)).configure(
+        unused_parameter_handler=UnusedParameterHandler.IGNORE,
+    )
+    i_a = p_a.bind()
+    i_b = p_b.bind(__read_map__={'x': 'y'})
+    c = Conveyance([i_a, i_b], name='AB')
+    composed = c.composed_doc()
+    assert 'AB' in composed
+    assert 'increment' in composed
+    assert 'double' in composed
+    # The composed doc is also spliced onto the instance.
+    assert c.__doc__ == composed
+
+
+# --- Phase 2.2: Reduce runtime ---
+
+
+def test_collapse_dims_drops_specified_dim():
+    """``collapse_dims`` removes spec-declared dims from outputs."""
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(x='d_keep'),
+        outputs=NamedDimensions(
+            dims={'y': ('d_keep', 'd_drop')},
+        ),
+    )
+    spec = DimSpec(
+        inputs=NamedDimensions.spec(y='d_drop'),
+        outputs=NamedDimensions.spec(y='d_keep'),
+    )
+    collapsed = collapse_dims(inner, spec)
+    assert collapsed.outputs.dims['y'] == 'd_keep'
+    # Inputs pass through unchanged.
+    assert collapsed.inputs.dims['x'] == 'd_keep'
+
+
+def test_collapse_dims_full_collapse_to_scalar():
+    """Collapsing every output dim leaves an empty tuple."""
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(x='d'),
+        outputs=NamedDimensions.spec(y='d'),
+    )
+    spec = DimSpec(
+        inputs=NamedDimensions.spec(y='d'),
+        outputs=NamedDimensions.spec(),
+    )
+    collapsed = collapse_dims(inner, spec)
+    assert collapsed.outputs.dims['y'] == ()
+
+
+def test_collapse_dims_passthrough_for_unmentioned_keys():
+    """Output keys not in ``spec.inputs`` survive unchanged.
+
+    ``collapse_dims`` normalizes single-element residuals to a bare
+    string (mirroring ``embed_dims._merge``); fully-collapsed keys
+    become ``()``. Tuple form is reserved for genuinely multi-dim
+    residuals.
+    """
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(),
+        outputs=NamedDimensions(
+            dims={'y': ('d',), 'z': ('e',), 'w': ('e', 'f')},
+        ),
+    )
+    spec = DimSpec(
+        inputs=NamedDimensions.spec(y='d', w='e'),
+        outputs=NamedDimensions.spec(),
+    )
+    collapsed = collapse_dims(inner, spec)
+    assert collapsed.outputs.dims['y'] == ()
+    assert collapsed.outputs.dims['z'] == 'e'
+    # Multi-dim residual stays as a tuple.
+    assert collapsed.outputs.dims['w'] == 'f'
+
+
+def test_collapse_dims_irrelevant_collapse_is_noop():
+    """Collapsing a dim absent from a key's outputs is a no-op."""
+    inner = DimSpec(
+        inputs=NamedDimensions.spec(),
+        outputs=NamedDimensions.spec(y='d_actual'),
+    )
+    spec = DimSpec(
+        inputs=NamedDimensions.spec(y='d_unrelated'),
+        outputs=NamedDimensions.spec(),
+    )
+    collapsed = collapse_dims(inner, spec)
+    assert collapsed.outputs.dims['y'] == 'd_actual'
+
+
+def test_reduce_sum_along_single_dim():
+    """``Reduce.over('a', reducer=sum)`` collapses 'a' on every output."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    mapped = Map.over('in_a', 'in_b')(i)
+    reduced = Reduce.over('in_a', reducer=sum)(mapped)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    )
+    new_state = reduced.run(state)
+    out = new_state.values['sum']
+    assert isinstance(out, Batch)
+    assert out.dims == ('in_b',)
+    # For in_b=10: (1+10)+(2+10)+(3+10) = 36; in_b=20: 13+14+15 = ...
+    assert out.slice(in_b=10) == (1 + 10) + (2 + 10) + (3 + 10)
+    assert out.slice(in_b=20) == (1 + 20) + (2 + 20) + (3 + 20)
+
+
+def test_reduce_full_collapse_returns_scalar():
+    """Collapsing every dim of a Batch yields a bare scalar."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    mapped = Map.over('in_a', 'in_b')(i)
+    reduced = Reduce.over('in_a', 'in_b', reducer=sum)(mapped)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    )
+    new_state = reduced.run(state)
+    out = new_state.values['sum']
+    # Not a Batch — fully collapsed.
+    assert not isinstance(out, Batch)
+    expected = sum((a + b) for a in [1, 2, 3] for b in [10, 20])
+    assert out == expected
+
+
+def test_reduce_partial_on_three_dims():
+    """Partial reduction on a 3-dim Batch yields a 2-dim Batch."""
+
+    def triadder(a: int, b: int, c: int) -> int:
+        return a + b + c
+
+    p = Primitive(triadder, output_spec=('total',))
+    i = p.bind()
+    m = Map.over('a', 'b', 'c')(i)
+    r = Reduce.over('b', reducer=sum)(m)
+    state = State(
+        schema={'a': int, 'b': int, 'c': int},
+        values={'a': [1, 2], 'b': [10, 20], 'c': [100, 200]},
+    )
+    new_state = r.run(state)
+    out = new_state.values['total']
+    assert isinstance(out, Batch)
+    assert set(out.dims) == {'a', 'c'}
+    # For (a=1, c=100): (1+10+100) + (1+20+100) = 232.
+    assert out.slice(a=1, c=100) == (1 + 10 + 100) + (1 + 20 + 100)
+    assert out.slice(a=2, c=200) == (2 + 10 + 200) + (2 + 20 + 200)
+
+
+def test_reduce_per_output_reducer_mapping():
+    """A ``Mapping[str, Reducer]`` selects per-output behavior.
+
+    ``Map.over`` assigns *every* iterated dim to *every* output —
+    so ``lsum`` and ``rsum`` are both on ``(a, b, c)`` even though
+    the underlying ``mixer`` only depends on a subset of those
+    dims. A per-output Reduce can collapse different axes for
+    different outputs.
+    """
+    p = Primitive(mixer, output_spec=('lsum', 'rsum'))
+    i = p.bind()
+    m = Map.over('a', 'b', 'c')(i)
+    r = Reduce(
+        inner=m,
+        spec=DimSpec(
+            inputs=NamedDimensions(
+                dims={'lsum': 'a', 'rsum': 'b'},
+            ),
+            outputs=NamedDimensions.spec(),
+        ),
+        reducer={'lsum': sum, 'rsum': max},
+    )
+    state = State(
+        schema={'a': int, 'b': int, 'c': int},
+        values={'a': [1, 2, 3], 'b': [10, 20], 'c': [100]},
+    )
+    new_state = r.run(state)
+    lsum = new_state.values['lsum']
+    rsum = new_state.values['rsum']
+    # lsum collapses 'a' -> retains ('b', 'c'); the reducer is sum.
+    # ``mixer.lsum = a + b``; for (b=10, c=100) sum over a in [1..3]:
+    # (1+10)+(2+10)+(3+10) = 36.
+    assert isinstance(lsum, Batch) and set(lsum.dims) == {'b', 'c'}
+    assert lsum.slice(b=10, c=100) == 36
+    assert lsum.slice(b=20, c=100) == 66
+    # rsum collapses 'b' -> retains ('a', 'c'); the reducer is max.
+    # ``mixer.rsum = b + c``; for (a=*, c=100) max over b in [10,20]:
+    # max(10+100, 20+100) = 120.
+    assert isinstance(rsum, Batch) and set(rsum.dims) == {'a', 'c'}
+    assert rsum.slice(a=1, c=100) == 120
+    assert rsum.slice(a=3, c=100) == 120
+
+
+def test_reduce_dim_spec_reflects_collapse():
+    """``Reduce.dim_spec`` advertises the collapsed output dims."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', reducer=sum)(m)
+    out_dims = r.dim_spec.outputs.dims['sum']
+    # Only 'in_b' remains for the output.
+    assert out_dims == 'in_b'
+
+
+def test_reduce_signature_drops_sequence_wrap():
+    """Reduced output schema retains the inner type, no Sequence wrap."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', 'in_b', reducer=sum)(m)
+    assert r.signature.output_schema['sum'] is int
+
+
+def test_reduce_in_conveyance_pipeline():
+    """Reduce composes inside a Conveyance and ``returns`` filtering."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', reducer=sum)(m)
+    pipeline = Conveyance([r], returns=('sum',), name='avg-by-b')
+    res = pipeline(in_a=[1, 2, 3], in_b=[10, 20])
+    sum_b = res['sum']
+    assert isinstance(sum_b, Batch) and sum_b.dims == ('in_b',)
+    assert sum_b.slice(in_b=10) == 36
+    assert sum_b.slice(in_b=20) == 66
+
+
+def test_reduce_passes_through_non_batch_outputs():
+    """A scalar inner output (no dims) is not affected by Reduce."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    # No Map wrapper — i runs once and produces a scalar.
+    r = Reduce.over('in_a', reducer=sum)(i)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': 1, 'in_b': 10},
+    )
+    new_state = r.run(state)
+    # The scalar passes through untouched: there was no Batch to
+    # reduce.
+    assert new_state.values['sum'] == 11
+
+
+def test_reduce_unknown_collapse_dim_is_noop():
+    """Collapsing a dim absent from the output's Batch is a no-op."""
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a')(i)
+    # Try to reduce over 'in_b' which isn't in the Batch's dims.
+    r = Reduce.over('in_b', reducer=sum)(m)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': [1, 2, 3], 'in_b': 10},
+    )
+    new_state = r.run(state)
+    out = new_state.values['sum']
+    # Untouched: still a Batch on 'in_a' (no-op reduction).
+    assert isinstance(out, Batch) and out.dims == ('in_a',)
+
+
+def test_reduce_per_output_missing_reducer_raises():
+    """A per-output mapping without a key raises a clear KeyError."""
+    p = Primitive(mixer, output_spec=('lsum', 'rsum'))
+    i = p.bind()
+    m = Map.over('a', 'b', 'c')(i)
+    r = Reduce(
+        inner=m,
+        spec=DimSpec(
+            inputs=NamedDimensions(
+                dims={'lsum': 'a', 'rsum': 'b'},
+            ),
+            outputs=NamedDimensions.spec(),
+        ),
+        reducer={'lsum': sum},  # rsum reducer omitted
+    )
+    state = State(
+        schema={'a': int, 'b': int, 'c': int},
+        values={'a': [1, 2], 'b': [10, 20], 'c': [100]},
+    )
+    with pytest.raises(KeyError, match='rsum'):
+        r.run(state)
+
+
+def test_reduce_mean_along_two_dims():
+    """``mean`` over two dims fully collapses to a scalar."""
+
+    def mean(xs):
+        return sum(xs) / len(xs)
+
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', 'in_b', reducer=mean)(m)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+    )
+    new_state = r.run(state)
+    expected_sum = sum(
+        (a + b) for a in [1, 2, 3] for b in [10, 20]
+    )
+    assert new_state.values['sum'] == expected_sum / 6
+
+
+def test_map_run_no_update_returns_outputs_separately():
+    """``Map._run_no_update`` returns ``(state_minus_outputs, outs)``.
+
+    Phase 1 left this method unimplemented on ``Map``; ``Reduce``
+    is the first wrapping node that calls into it. This test
+    pins the contract independently so a regression is caught
+    even if Reduce changes implementation.
+    """
+    p = Primitive(adder, output_spec=('sum',))
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    state = State(
+        schema={'in_a': int, 'in_b': int},
+        values={'in_a': [1, 2], 'in_b': [10, 20]},
+    )
+    new_state, outputs = m._run_no_update(state)
+    # ``sum`` removed from state, returned as outputs.
+    assert 'sum' not in new_state.values
+    assert 'sum' in outputs
+    out_batch = outputs['sum']
+    assert isinstance(out_batch, Batch)
+    assert set(out_batch.dims) == {'in_a', 'in_b'}
+    assert out_batch.slice(in_a=1, in_b=10) == 11
+    assert out_batch.slice(in_a=2, in_b=20) == 22
+
+
+def test_reduce_purity_propagates_from_inner():
+    """``Reduce.purity`` reflects its inner instruction's purity."""
+    from conveyant.core import PrimitivePurity
+
+    p = (
+        Primitive(adder, output_spec=('sum',))
+        .configure(purity=PrimitivePurity.REF)
+    )
+    i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+    m = Map.over('in_a', 'in_b')(i)
+    r = Reduce.over('in_a', reducer=sum)(m)
+    assert r.purity is PrimitivePurity.REF
