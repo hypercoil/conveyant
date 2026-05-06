@@ -1,0 +1,88 @@
+---
+title: "conveyant"
+subtitle: "Introspectable instruction-graph compositional engine"
+---
+
+`conveyant` is a **stdlib-only substrate for instruction-graph
+pipelines** with a named-dim algebra and inspectable orchestration
+nodes. It gives downstream libraries a small, frozen vocabulary
+(`Primitive`, `Instruction`, `Conveyance`, `Map`, `Reduce`,
+`State`, `Batch`, `DimSpec`) plus the algebra that connects them.
+
+## What it offers
+
+- **A named-dim algebra over arbitrary Python values.** Pipelines
+  iterate over named axes (`subject × run × parcellation × ...`)
+  via natural-outer-join, not nested `for` loops. The dim spec is
+  algebraic (`embed_dims`, `compose_dims`, `collapse_dims`), not
+  positional, so dims compose cleanly across `Map`, `Reduce`, and
+  `Conveyance` boundaries.
+- **Introspectable nodes.** Every executable carries a derivable
+  `signature`, `dim_spec`, `consumes` set, `purity` flag, and
+  `composition_parameter_order`. Downstream libraries traverse the
+  tree to optimize, validate, or render it.
+- **Lift-out for free.** When a wrapping `Map` iterates dims that
+  an inner step does not depend on, the engine partitions the
+  inner Conveyance into per-step minimal sub-iterations. No code
+  change required at the call site; the analysis runs from
+  `dim_spec` and signature alone.
+- **Interpreter seams.** `Primitive`, `Map`, `Reduce`, and
+  `Conveyance` each carry a `dispatch` table keyed by interpreter
+  name. A JAX backend can swap Python iteration for `vmap`; a
+  pydra backend can emit a single `MapNode` instead of unrolling.
+  Coverage doesn't have to be exhaustive — anything unregistered
+  falls through to the vanilla runtime.
+- **No runtime dependencies.** The whole library is one file of
+  pure Python on the standard library. Substrate libraries (`hyve`,
+  `entense`) layer their own dependencies on top without inheriting
+  any from us.
+
+## Where it fits
+
+`conveyant` is the orchestration substrate for two in-house
+libraries — `hyve` (compositional visualisation) and `entense`
+(tensor-workflow assembler). It is *not* a numerical compute
+engine, a scheduler, or a workflow manager; it's the layer that
+sits below those, providing the value-and-dim algebra they
+compose against.
+
+## Quick taste
+
+```python
+from conveyant import Conveyance, Map, Primitive
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+m = Map.over('in_a', 'in_b')(i)
+pipe = Conveyance([m], returns=('sum',), name='grid-add')
+
+result = pipe(in_a=[1, 2, 3], in_b=[10, 20])
+result['sum'].map['in_a', 'in_b']
+# {(1, 10): 11, (1, 20): 21, (2, 10): 12, ...}
+```
+
+The signature, dim spec, and per-step pipeline are all queryable —
+`pipe.summary()` prints the table; `pipe.dim_spec` is the algebra.
+
+## Where to next
+
+- **New here?** Start with the [Getting started
+  tutorial](tutorials/getting-started.qmd).
+- **Need a recipe?** See the [how-to guides](how-to/compose-pipelines.qmd).
+- **Curious why?** Read the [design
+  rationale](explanation/design-rationale.qmd).
+- **Looking up an API?** The [reference](reference/index.qmd) is
+  generated from docstrings.
+
+## Constraints
+
+- **Zero non-stdlib runtime dependencies.** Anything more
+  ambitious belongs in a downstream library.
+- **Frozen value types.** Every node is an immutable dataclass;
+  every "modification" returns a new instance.
+- **Rigorous typing.** `typing.Protocol` for the executable
+  surface, concrete generics throughout.
+- **`blue` style, 79-char lines.**

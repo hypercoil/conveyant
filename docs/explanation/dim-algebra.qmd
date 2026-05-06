@@ -1,0 +1,159 @@
+---
+title: "The dim algebra"
+---
+
+`conveyant` operates on **named dims**, not positional axes. This
+document explains the algebra: the data structures (`DimSpec`,
+`NamedDimensions`, `Batch`), the three operators
+(`compose_dims`, `embed_dims`, `collapse_dims`), and the
+runtime types (`State`, `Batch`) the algebra is computed over.
+
+## NamedDimensions and DimSpec
+
+`NamedDimensions` is a thin wrapper over a mapping from
+*parameter names* to *dim names*. A parameter can carry a single
+dim (a `str`), a tuple of dims, or be scalar (`()` / empty).
+
+```python
+from conveyant import NamedDimensions, DimSpec
+
+inputs = NamedDimensions.spec(image='subject', mask='subject')
+outputs = NamedDimensions.spec(masked='subject')
+spec = DimSpec(inputs=inputs, outputs=outputs)
+# spec: (image: subject, mask: subject) -> (masked: subject)
+```
+
+`DimSpec` derives a useful inversion automatically:
+`spec.input_dims = {dim_name: tuple_of_param_names}` — the
+provenance map that says "dim `subject` is provided by parameters
+`(image, mask)`".
+
+### De novo dims
+
+`DimSpec` permits output dims that don't appear among the input
+dims. These are *fresh* — the runtime auto-wraps any list/tuple
+return into a `Batch` keyed on that fresh dim:
+
+```python
+def sampler(distribution: str) -> list:
+    return [1, 2, 3, 4]
+
+p = (
+    Primitive(sampler, output_spec=('samples',))
+    .set_dim(
+        inputs=NamedDimensions.spec(),
+        outputs=NamedDimensions.spec(samples='sample'),
+    )
+)
+# After running: state.values['samples'] is a Batch on dim 'sample'
+# with coords (0, 1, 2, 3) and values [1, 2, 3, 4].
+```
+
+Fresh dims are how pagination, sampler primitives, and any "this
+output spans a new axis" pattern fit into the algebra without
+forcing the user to construct Batches by hand.
+
+## Batch
+
+`Batch(dims, coords, values)` is the addressable named-tensor.
+
+- `dims: tuple[str, ...]` — the named axes.
+- `coords: list[tuple[Any, ...]]` — one coord per stored value,
+  ordered to match `dims`.
+- `values: list[Any]` — the stored values.
+
+Slicing returns either a residual `Batch` (when ≥1 dim remains
+unindexed) or a scalar (when fully indexed):
+
+```python
+batch = Batch(
+    dims=('subject', 'run'),
+    coords=[(0, 0), (0, 1), (1, 0), (1, 1)],
+    values=[1.0, 2.0, 3.0, 4.0],
+)
+batch.slice(subject=0)  # Batch(('run',), [(0,), (1,)], [1.0, 2.0])
+batch.slice(subject=0, run=1)  # 2.0 (scalar)
+batch.slice(subject=2)  # Batch(('run',), [], [])  (empty residual)
+batch.slice(subject=2, run=2)  # None  (no match)
+```
+
+Query keys not in `self.dims` are ignored, which is what lets a
+state-cursor pass a wider coord-mapping than any given Batch
+carries.
+
+## State and the cover graph
+
+A `State` is a frozen view over `dict[str, Any | Batch]`, plus a
+`schema: dict[str, Type]`, plus an interpreter `context`.
+Iteration over a `State` is computed by joining its Batches
+across shared dims:
+
+- `state.available_dims` — dim → tuple of state keys carrying it.
+- `state.available_levels` — dim → tuple of distinct values seen.
+- `state.list_coords(map_spec)` — the *cover graph*: a natural
+  outer join across all Batches whose dims appear in `map_spec`,
+  with three completion policies (`RAISE`, `SKIP`, `TRY_DEFAULT`).
+
+The cover graph is what makes multi-Batch states iterable. If
+`anatomy` lives on `(subject,)` and `bold` on `(subject, run)`, a
+join across `(subject, run)` yields one row per existing
+`(subject, run)` pair — *not* the cross product, which would
+duplicate `anatomy` against absent runs.
+
+## The three operators
+
+### `compose_dims(lhs, rhs, consumed)` — sequential
+
+Models `rhs` running after `lhs`. `rhs` inputs satisfied by `lhs`
+outputs disappear. Shared input keys must agree by *set* of dim
+names; mismatched names raise.
+
+Used by `Conveyance.dim_spec` to fold the per-step specs into a
+composed surface.
+
+### `embed_dims(outer, inner)` — structural embedding
+
+Models `inner` running once per outer coordinate. The resulting
+input/output dim tuples concatenate the outer's dims in front of
+the inner's, with order preserved and duplicates removed.
+
+**Delegation**: a dim shared between outer and inner appears once
+and the runtime hands the residual `Batch` to the inner.
+
+Used by `Map.dim_spec`.
+
+### `collapse_dims(inner, spec)` — reduction
+
+Dual of `embed_dims`. Removes `spec.inputs[k]`-declared dims from
+`inner.outputs[k]`. Output keys not declared in `spec.inputs` pass
+through.
+
+Used by `Reduce.dim_spec`.
+
+## Practical worked example
+
+```python
+from conveyant import (
+    Conveyance, Map, NamedDimensions, Primitive, Reduce,
+)
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+
+# Map: outer iteration over (in_a, in_b)
+m = Map.over('in_a', 'in_b')(i)
+m.dim_spec
+# (in_a: in_a, in_b: in_b) -> (sum: in_a × in_b)
+
+# Reduce: collapse 'in_a' off the Map's output
+r = Reduce.over('in_a', reducer=sum)(m)
+r.dim_spec
+# (in_a: in_a, in_b: in_b) -> (sum: in_b)
+```
+
+Notice that `r.dim_spec.outputs.dims['sum']` lost `in_a`. That's
+the algebra acting; downstream consumers of `r` see a Batch on
+`(in_b,)` only.

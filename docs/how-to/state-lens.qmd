@@ -1,0 +1,198 @@
+---
+title: "Read state through a typed lens"
+---
+
+**Problem:** the `dict[str, Any]` returned by a conveyance is awkward
+in user-facing code. You want attribute access, IDE completion, and
+type-checker hints — without giving up the "any string is a state
+key" generality of `State`.
+
+`StateLens` is a thin read-only wrapper that exposes
+`state.values` as attributes. It is the public seam that downstream
+libraries (`hyve`, `entense`) reach for when they want to hand a
+typed object to their users.
+
+## Basic attribute access
+
+```python
+from conveyant import State, StateLens
+
+state = State(
+    schema={'plotter': str, 'colormap': str},
+    values={'plotter': 'p', 'colormap': 'viridis'},
+)
+lens = StateLens(state)
+lens.plotter    # 'p'
+lens.colormap   # 'viridis'
+```
+
+(`test_state_lens_attribute_access`.)
+
+Three contracts that round out the base class:
+
+- **Read-only.** Assignment raises `AttributeError`. To produce a
+  new state, use `state.update(...)`.
+
+  ```python
+  lens.plotter = 'q'  # raises AttributeError
+  ```
+
+  (`test_state_lens_is_read_only`.)
+
+- **Containment.** `'key' in lens` is a key check against
+  `state.values`.
+
+  ```python
+  'plotter' in lens   # True
+  'missing' in lens   # False
+  ```
+
+  (`test_state_lens_contains`.)
+
+- **Missing keys.** Reading an absent attribute raises
+  `AttributeError` with a message naming the available keys.
+
+## Subclassing for type hints
+
+Annotations on a subclass are **advisory** — they declare the keys
+your IDE and type-checker should expect, but the lens does no
+runtime enforcement.
+
+```python
+class HyveLens(StateLens):
+    plotter: str
+    camera: str
+
+state = State(schema={'plotter': str}, values={'plotter': 'p'})
+lens = HyveLens(state)
+lens.plotter   # 'p'
+# `lens.camera` would raise AttributeError because the state does
+# not have that key — the annotation alone does not create one.
+```
+
+This deliberate choice keeps `StateLens` instantiable over **partial**
+states (a common situation mid-pipeline). `test_state_lens_subclass_annotations_advisory`
+pins the contract.
+
+## End-to-end: a Conveyance with a mutable backend
+
+Here is the canonical example a downstream library wires up: a
+single mutable rendering backend is constructed by one primitive,
+mutated by several layering primitives, and finally read through a
+typed `StateLens` subclass.
+
+```python
+from conveyant import (
+    Conveyance, Instruction, Primitive, PrimitivePurity, State, StateLens,
+)
+
+
+class MockPlotter:
+    def __init__(self) -> None:
+        self.layers: list[str] = []
+        self.color: str | None = None
+
+    def add_layer(self, name: str) -> None:
+        self.layers.append(name)
+
+    def set_color(self, color: str) -> None:
+        self.color = color
+
+
+class PlotLens(StateLens):
+    plotter: MockPlotter
+    title: str
+
+
+def open_plot() -> MockPlotter:
+    """Initialize a fresh plotter."""
+    return MockPlotter()
+
+def add_layer(plotter: MockPlotter, layer: str) -> MockPlotter:
+    """Add a named layer in-place and return the plotter."""
+    plotter.add_layer(layer)
+    return plotter
+
+def render(plotter: MockPlotter, color: str) -> MockPlotter:
+    """Set the colormap in-place and return the plotter."""
+    plotter.set_color(color)
+    return plotter
+
+p_open = Primitive(open_plot, output_spec=('plotter',))
+p_layer = Primitive(
+    add_layer, output_spec=('plotter',),
+).configure(purity=PrimitivePurity.REF)
+p_render = Primitive(
+    render, output_spec=('plotter',),
+).configure(purity=PrimitivePurity.REF)
+
+pipeline = Conveyance(
+    [
+        Instruction(p_open),
+        p_layer.bind(layer='anatomy'),
+        p_layer.bind(layer='bold'),
+        p_render.bind(color='viridis'),
+    ],
+    returns=('plotter', 'title'),
+    name='render-pipeline',
+)
+
+result = pipeline(title='demo')
+
+# Wrap the result in a typed lens for downstream consumption.
+final = State(
+    schema={'plotter': MockPlotter, 'title': str},
+    values=result,
+)
+lens = PlotLens(final)
+
+lens.plotter.layers   # ['anatomy', 'bold']
+lens.plotter.color    # 'viridis'
+lens.title            # 'demo'
+```
+
+This is `test_state_lens_workflow_with_mutable_backend`, lifted
+verbatim. A few things to notice:
+
+- `purity=PrimitivePurity.REF` is annotated on the mutating
+  steps. This is metadata that the engine consults when deciding
+  whether to lift-out (mutating steps are not lift-safe). It does
+  not change runtime behavior in the default interpreter.
+- The pipeline-level purity is the **least-strict** of any step —
+  here `REF`, because `add_layer` and `render` mutate the plotter.
+- The lens's read-only contract still holds even when the *backend*
+  is mutable. `lens.plotter = MockPlotter()` raises; `lens.plotter.add_layer('x')`
+  does not, because the lens is delegating attribute access to the
+  underlying object.
+
+### Variations
+
+- Pass `returns=None` to expose every state key, then construct a
+  `StateLens` over the full state. Useful for debugging.
+- A single `StateLens` instance can be reused across multiple
+  `state` snapshots — but each snapshot is separate; the lens does
+  not track changes.
+- The lens is `__slots__`-based and stores only one reference, so
+  there is no measurable overhead vs. a dict lookup.
+
+## Where the lens fits
+
+In substrate libraries that build on `conveyant`, the lens is the
+**typed entry point** that user code reaches for. The pattern is:
+
+1. The library defines a `Lens(StateLens)` subclass with all the
+   keys its primitives produce.
+2. The library exposes a high-level API that runs the conveyance
+   and hands back the lens, not the raw `dict`.
+3. Users get attribute access, IDE completion, and a discoverable
+   surface — without the library having to invent its own DTO type.
+
+`hyve` and `entense` both follow this pattern.
+
+## Where to next
+
+- [Compose pipelines](compose-pipelines.qmd) — building the
+  Conveyance whose output the lens reads.
+- [Purity and mutation](../explanation/purity-and-mutation.qmd) —
+  the rationale for the `PrimitivePurity` flag and how mutation
+  interacts with lift-out.

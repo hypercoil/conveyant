@@ -1,0 +1,127 @@
+---
+title: "Design rationale"
+---
+
+This document explains *why* `conveyant` is shaped the way it is.
+For *what* the API does, see the [reference](../reference/index.qmd).
+
+## The nine value types
+
+`conveyant` exposes a small vocabulary. Each type is a frozen
+dataclass; "modifying" any of them returns a new instance.
+
+| Type | Role |
+|------|------|
+| `Primitive` | Wraps a callable. Carries `fn`, `output_spec`, `dim_spec`, `cfg`, and a `dispatch` table for interpreters. |
+| `ArgumentSpec` | Pure rebinding metadata — read-map, write-map, consume set, protected set, parameter order. |
+| `Instruction` | A `Primitive` bound by an `ArgumentSpec`. The atomic executable node. |
+| `Conveyance` | An ordered sequence of `InstructionProtocol` nodes. Itself an `InstructionProtocol`. |
+| `Map` | Wraps any `InstructionProtocol`. Iterates a `DimSpec` of outer dims; each inner runs once per coord. |
+| `Reduce` | Wraps any `InstructionProtocol`. Collapses dims off the inner's outputs via a `Reducer`. |
+| `State` | A frozen view over `dict[str, Any | Batch]` plus a schema and an interpreter `context`. |
+| `Batch` | Addressable named-tensor primitive: `dims`, `coords`, `values`. Slice and iterate. |
+| `DimSpec` | A pair of `NamedDimensions` describing input and output dim assignments per parameter. |
+
+`InstructionProtocol` is a `typing.Protocol` exposing `signature`,
+`dim_spec`, `consumes`, `purity`, `composition_parameter_order`,
+`run`, `_run_no_update`. `Instruction`, `Conveyance`, `Map`, and
+`Reduce` all structurally satisfy it.
+
+## Why named dims
+
+Positional dim ordering (`Tensor[batch, channel, h, w]`) is fine
+when every step in a pipeline agrees on the order. The moment two
+steps see the same data along different axis orderings — or a
+reduction collapses a middle axis — positional ordering becomes a
+ledger of accidents. **Named dims push that bookkeeping into the
+algebra.**
+
+Concretely, the named-dim algebra is two operators on `DimSpec`:
+
+- `compose_dims(lhs, rhs, consumed)` for sequential composition
+  (Conveyance). Shared keys must agree by *set* of dims, not
+  tuple — order is presentational; semantics is set-of-dims.
+- `embed_dims(outer, inner)` for structural embedding (Map). Outer
+  dims appear once in front of inner dims, with delegation when
+  outer and inner share a dim name (then the inner sees the
+  residual `Batch` directly).
+- `collapse_dims(inner, spec)` for `Reduce` — strip declared dims
+  off the inner's outputs.
+
+These three operators make a `Map(D)(Conveyance(steps))` rewrite
+into `Conveyance([Map(D'_i)(s_i)…])` purely structural — no
+runtime data needed.
+
+## Why introspection
+
+Every executable node carries machinery a downstream library can
+read without running anything:
+
+- `signature` — a `PrimitiveSignature` (an `inspect.Signature` plus
+  output schema). Composition produces a derived signature; `Map`
+  wraps dim-bearing parameters as `Sequence[T]`.
+- `dim_spec` — the named-dim algebra surface. Composes via
+  `compose_dims` / `embed_dims` / `collapse_dims`.
+- `consumes` — the state keys this node will remove during
+  execution. Composition uses this to track what "disappears" from
+  the pipeline's external surface.
+- `purity` — `STRICT` / `REF` / `MUTATING`. Lift-out gates on this.
+- `composition_parameter_order` — `LEFT_FIRST` / `RIGHT_FIRST`,
+  presentational; affects only the assembled signature's parameter
+  order.
+
+A `Conveyance` of 30 steps prints to a single table via
+`pipe.summary()`. A pipeline's algebraic surface is identical to
+its observed behaviour minus the call counts.
+
+## Why frozen value types
+
+Every node is `@dataclasses.dataclass(frozen=True)`. Every
+"modification" — `with_dispatch`, `with_pre`, `with_post`,
+`configure` — returns a new instance via `dataclasses.replace`.
+This buys three things:
+
+1. **Composition safety.** A node can be reused across multiple
+   pipelines without aliasing concerns.
+2. **Cacheable analyses.** `Map._lifted` is a `cached_property`
+   because the static dim-dependency analysis depends only on the
+   tree shape, which never changes.
+3. **Clear provenance.** A pipeline at `t=10s` is the same object
+   it was at `t=0s`; whatever logged it can replay it.
+
+The cost is modest constructor boilerplate. Worth it.
+
+## Why the `_run_no_update` / `run` split
+
+Each `InstructionProtocol` exposes both:
+
+- `run(state) -> State` — fold output back into state and return.
+- `_run_no_update(state) -> (state_minus_outputs, outputs_dict)` —
+  return outputs *separately* from state.
+
+A wrapping `Map` calls the inner's `_run_no_update` because it
+needs to assemble per-coord outputs into Batches *before* writing
+them back. `Reduce` does the same for its inner. The split is the
+mechanism that lets nodes compose without forcing intermediate
+materialisation.
+
+`State.project(keys)` is the helper underneath both methods: it
+splits a state into `(state_minus_keys, projected_dict)` in one
+call.
+
+## Why dispatch instead of subclassing
+
+Alternative interpreters (JAX, pydra, multiprocessing) need to
+override execution. Two routes:
+
+- **Subclass** `Map`, `Reduce`, `Conveyance` and override `run`.
+  Means downstream libraries fork the type hierarchy, and a
+  pipeline mixing JAX'd and Python'd nodes carries two orthogonal
+  type families through it.
+- **Dispatch table** keyed by interpreter name. The pipeline tree
+  shape is fixed; only the registered backend changes per
+  interpreter. Coverage doesn't have to be exhaustive.
+
+We chose dispatch. See [purity and
+mutation](purity-and-mutation.qmd) for how `STRICT`/`REF`/`MUTATING`
+gates lift-out and (eventually) interpreter dispatch.

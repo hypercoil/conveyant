@@ -1,0 +1,151 @@
+---
+title: "Lift-out optimization"
+---
+
+When a `Map` wraps a `Conveyance`, naive iteration re-runs every
+step of the inner conveyance for every outer coordinate — even
+steps that don't depend on the iterated dims. **Lift-out**
+rewrites the tree so each step iterates only its minimal subspace.
+
+This document covers the rewrite, the static analysis behind it,
+when it kicks in, and when it doesn't.
+
+## The motivating case
+
+Given two adders, three input lists, and four algebraically
+equivalent compositions:
+
+```python
+a, b, c = [0, 1, 2], [0, 10, 20], [0, 100, 200]
+
+# Case 1: each step Map'd at the optimal granularity.
+top1 = Conveyance([
+    Conveyance([Map.over('in_a', 'in_b')(i1)], returns=('sum_1',)),
+    Map.over('in_a', 'in_b', 'in_c')(i2),
+])
+
+# Case 2: nested Conveyance inside an outer Map(in_c).
+top2 = Conveyance([
+    Map.over('in_c')(Conveyance([
+        Conveyance([Map.over('in_a', 'in_b')(i1)]),
+        i2,
+    ])),
+])
+
+# Case 3: flat inner Conveyance, outer Map(in_c).
+top3 = Conveyance([
+    Map.over('in_c')(Conveyance([
+        Map.over('in_a', 'in_b')(i1),
+        i2,
+    ])),
+])
+
+# Case 4: bare Conveyance, outer Map iterates everything.
+top4 = Conveyance([
+    Map.over('in_a', 'in_b', 'in_c')(Conveyance([i1, i2])),
+])
+```
+
+The optimal call count is `len(a)*len(b) + len(a)*len(b)*len(c)`
+(`= 9 + 27 = 36`): `i1` runs once per `(a, b)` pair, `i2` runs
+once per `(a, b, c)` triple. The naive runtime would call `i1`
+`27` times in case 4 — three redundant calls per `(a, b)` pair.
+
+With lift-out, all four cases hit `36`. See
+`tests/test_core.py::test_multiverse`.
+
+## How it works
+
+Lift-out is a **runtime tree rewrite**, computed once per `Map`
+instance and cached. The rewrite turns
+
+```
+Map(D)(Conveyance([s_1, s_2, ..., s_n]))
+```
+
+into
+
+```
+Conveyance([Map(D'_1)(s_1), Map(D'_2)(s_2), ..., Map(D'_n)(s_n)])
+```
+
+where each `D'_i ⊆ D` is the subset of `D` that step `s_i` reads
+(directly or transitively through earlier steps' outputs). When
+`D'_i = ∅`, step `i` runs once with no Map wrapper. When
+`D'_i = D`, step `i` runs in the full outer (no change). When
+`D'_i` is a strict subset, step `i` runs over its minimal
+subspace.
+
+### Static analysis
+
+`_outer_dim_dependencies(steps, outer_keys)` walks the steps in
+order, tracking for each step:
+
+- *Direct* outer-dim reads: signature parameters that intersect
+  `outer_keys`.
+- *Transitive* deps: for parameters produced by an earlier step,
+  inherit that earlier step's `D'_i`.
+
+The implementation is a single forward pass — no fixed-point
+iteration needed because state-key reads are linear.
+
+### When lift-out applies
+
+`lift_out(map_node)` returns the rewrite when:
+
+- The inner is a `Conveyance` (otherwise nothing to lift).
+- Every step's `purity` is `STRICT` (otherwise the rewrite is
+  unsafe; lift-out emits a `LiftBlockedWarning`).
+- At least one step has `D'_i ⊊ D` (otherwise the rewrite would
+  be a no-op and the runtime path is shorter without it).
+
+When any of these fail, `lift_out` returns the original `Map`
+unchanged. The default `Map.run` falls through to the standard
+Python iteration.
+
+### Why dispatch fires before lift-out
+
+`Map.run`'s resolution order is:
+
+1. Interpreter `dispatch[state.interpreter]` if registered.
+2. `self._lifted` if a rewrite applies.
+3. `self.default_run` (vanilla Python iteration).
+
+A JAX-vmap or pydra-MapNode backend wants the *unlifted* shape so
+its own analysis sees the original Conveyance. Backends that
+*want* lift-out can call `lift_out(self).run(state)` themselves.
+
+## What lift-out does NOT do
+
+- **Cross-Conveyance lifting.** The rewrite lives strictly inside
+  one `Map(Conveyance(…))` boundary. It does not lift steps out of
+  `Conveyance([…, m_wrapping_conveyance, …])` into a sibling
+  position.
+- **Caching across calls.** Each outer call rebuilds outputs from
+  scratch. Memoization lives in the (hypothetical) future.
+- **Mutation-aware lifting.** If any step has `purity != STRICT`,
+  lift-out is skipped — even if some steps would have been safe.
+
+## The diagnostic surface
+
+Two warnings tell you about iteration the engine couldn't see or
+couldn't optimize:
+
+- `ImplicitBroadcastWarning` — emitted when
+  `Instruction._auto_broadcast` fires. Means: a primitive
+  received a `Batch` on a dim it didn't declare; the runtime
+  iterated implicitly. Wrap in `Map.over(*dims)` for visibility.
+- `LiftBlockedWarning` — emitted when `lift_out` declined to
+  rewrite because of non-`STRICT` purity. Names the blocking step
+  and its purity flag.
+
+Treat both as actionable: each one is a signpost that the engine
+*could* have done better given more visibility.
+
+## Algebraic invariant
+
+`Map.dim_spec` is **unchanged** by lift-out. The rewrite is a
+runtime optimization, not a semantic transform — the public
+algebra surface (`signature`, `dim_spec`, `consumes`) is identical
+before and after. `lift_out` produces a different *executable*
+tree, not a different *algebraic* tree.

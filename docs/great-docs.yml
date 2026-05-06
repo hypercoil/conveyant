@@ -1,0 +1,46 @@
+# great-docs configuration for conveyant.
+#
+# great-docs is the modern Quarto-based docs generator from Posit
+# (https://github.com/posit-dev/great-docs). It auto-discovers the
+# public API from the package source, detects docstring style, and
+# renders the API reference automatically. Hand-authored prose
+# (tutorials, how-to guides, explanations) lives alongside the
+# generated reference.
+#
+# Build / preview locally:
+#   pip install great-docs
+#   great-docs preview
+#
+# CI rendering:
+#   great-docs build  # produces ./_site
+package: conveyant
+package_path: ../src/conveyant
+
+site:
+  title: "conveyant"
+  description: >
+    Introspectable instruction-graph compositional engine.
+    Zero non-stdlib runtime dependencies.
+  url: https://github.com/REPLACE-WITH-OWNER/conveyant
+
+navigation:
+  - section: "Tutorials"
+    items:
+      - tutorials/getting-started.qmd
+      - tutorials/multiverse-pipeline.qmd
+  - section: "How-to"
+    items:
+      - how-to/compose-pipelines.qmd
+      - how-to/map-and-reduce.qmd
+      - how-to/state-lens.qmd
+      - how-to/register-interpreter.qmd
+  - section: "Reference"
+    auto: true  # great-docs generates this from the package
+  - section: "Explanation"
+    items:
+      - explanation/design-rationale.qmd
+      - explanation/dim-algebra.qmd
+      - explanation/lift-out.qmd
+      - explanation/purity-and-mutation.qmd
+
+docstring_style: numpy

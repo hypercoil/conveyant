@@ -1,0 +1,108 @@
+---
+title: "Purity and mutation"
+---
+
+::: {.callout-warning}
+**Purity contracts are documented metadata, not runtime checks.**
+Today, `PrimitivePurity` is *queryable* — `prim.purity`,
+`inst.purity`, `conv.purity` — and is consumed by lift-out as a
+"safe to rewrite" gate. Nothing else in the runtime currently
+validates the contract, and `ImplicitMutationWarning` is reserved
+but never emitted. The semantics described below are the
+*intended* future contract.
+:::
+
+## The three levels
+
+`PrimitivePurity` is a tri-valued enum on `PrimitiveConfig.purity`:
+
+- **`STRICT`** *(default)*. The primitive does not mutate its
+  inputs. May be safely cached, lifted, or evaluated by an
+  alternative interpreter. Every Phase-1 primitive implicitly
+  satisfied this.
+- **`REF`**. The primitive may mutate its inputs *by design*. The
+  classic example is a `pyvista.Plotter` instance that's threaded
+  through a chain of "add this layer" steps. Lift-out skips the
+  step (a lifted plotter would be one plotter shared across
+  outer coords, which is wrong); the would-be mutation diagnostic
+  is suppressed.
+- **`MUTATING`**. Same as `REF` plus a runtime diagnostic when a
+  shallow check detects an input value's identity was replaced
+  *and* that input was not declared as an output. Strictly more
+  paranoid than `REF`; useful when porting legacy code that
+  mutates ad-hoc.
+
+## Why surface the flag
+
+The `purity` flag exists to gate **algebraic transformations** the
+engine performs without your active involvement. Right now there
+is exactly one such transformation — lift-out — but the gate is
+load-bearing for any future optimization that depends on a step
+being callable more than once on the same input, or callable in
+a different order than declared:
+
+- Lift-out: a `STRICT` step can be hoisted out of a wrapping
+  `Map`'s iteration and run once on the un-iterated state. A
+  `REF` step cannot — running it once would short-circuit the
+  intended per-coord mutation.
+- (Future) Memoization: `STRICT` is the prerequisite. `REF` and
+  `MUTATING` cannot be cached.
+- (Future) Alternative interpreters: a JAX backend wants only
+  `STRICT` primitives in the traced region.
+
+`Conveyance.purity` is the *least-strict* purity across its
+contained steps — the conveyance is at least as mutable as its
+weakest link.
+
+## Worked example
+
+A mock plotter pipeline (from
+`tests/test_core.py::test_state_lens_workflow_with_mutable_backend`):
+
+```python
+class MockPlotter:
+    def __init__(self):
+        self.layers, self.color = [], None
+    def add_layer(self, name): self.layers.append(name)
+    def set_color(self, c): self.color = c
+
+def open_plot() -> MockPlotter:
+    return MockPlotter()
+
+def add_layer(plotter: MockPlotter, layer: str) -> MockPlotter:
+    plotter.add_layer(layer)
+    return plotter
+
+p_open = Primitive(open_plot, output_spec=('plotter',))
+p_layer = Primitive(add_layer, output_spec=('plotter',)).configure(
+    purity=PrimitivePurity.REF,
+)
+pipeline = Conveyance([
+    Instruction(p_open),
+    p_layer.bind(layer='anatomy'),
+    p_layer.bind(layer='bold'),
+], returns=('plotter',))
+
+assert pipeline.purity is PrimitivePurity.REF
+```
+
+The pipeline is `REF` because two of its steps are. Lift-out
+won't touch it. (Today nothing else does either, but the gate is
+the right one for any future engine work.)
+
+## Why not enforce now
+
+Detecting mutation reliably without deep-copy is fragile: shallow
+identity checks miss in-place edits to mutable values; deep
+copies are expensive and break reference-typed inputs (the very
+case `REF` exists for). Rather than ship a fragile heuristic, we
+shipped the flag with documented semantics and the lift-out gate.
+A real check lands when a real consumer needs it — likely
+alongside the first concrete second interpreter.
+
+## What `ImplicitMutationWarning` is for
+
+It's a **reserved warning category**. Downstream libraries can
+already register filters / promotions for it, so when the runtime
+check lands, their CI gates already know what to do. Treat it as
+a forward-compatibility seam, not a feature.

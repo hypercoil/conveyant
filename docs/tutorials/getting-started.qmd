@@ -1,0 +1,133 @@
+---
+title: "Getting started"
+---
+
+This tutorial walks you from zero to a working two-step pipeline.
+By the end you'll know how to wrap a Python function as a
+`Primitive`, bind it into an `Instruction`, run it through a
+`Conveyance`, and inspect the resulting object.
+
+## Install
+
+```bash
+pip install conveyant
+```
+
+`conveyant` is stdlib-only — there is nothing else to install.
+
+## Wrap a function as a Primitive
+
+A `Primitive` is the leaf of a pipeline: a Python callable plus an
+output schema declaring the names (and optionally types) of what it
+produces.
+
+```python
+from conveyant import Primitive
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p = Primitive(adder, output_spec=('sum',))
+p(a=1, b=2)
+# {'sum': 3}
+```
+
+Two things to notice:
+
+- `output_spec=('sum',)` names the single output `sum`. The return
+  type is inferred from the function's annotations.
+- A primitive is always called with **keyword arguments** and always
+  returns a **dict** keyed by output names.
+
+## Bind to an Instruction with renamed parameters
+
+A pipeline carries its values in a shared `State`. The keys in
+`State` rarely match a function's parameter names, so you bind the
+primitive into an `Instruction` that knows how to read from state.
+
+```python
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+```
+
+`__read_map__` says: "to call this primitive, look up `in_a` from
+state and pass it as `a`; look up `in_b` and pass it as `b`."
+
+## Build a single-step Conveyance
+
+A `Conveyance` is an ordered sequence of instructions plus an
+optional `returns` filter that controls which state keys are
+exposed at the public surface.
+
+```python
+from conveyant import Conveyance
+
+pipe = Conveyance([i], returns=('sum',))
+pipe(in_a=10, in_b=5)
+# {'sum': 15}
+```
+
+Calling the conveyance with keyword arguments populates a fresh
+`State`, runs each instruction in sequence, and returns the
+projection of the final state.
+
+## Inspect the pipeline
+
+Every node carries an introspectable signature, dim spec, and
+human-readable summary.
+
+```python
+pipe.signature.parameters
+# {'in_a': <Parameter "in_a: int">, 'in_b': <Parameter "in_b: int">}
+
+pipe.signature.output_schema
+# {'sum': int}
+
+pipe.dim_spec
+# DimSpec(inputs=(), outputs=())   # no named dims yet
+
+print(pipe.summary())
+# <Conveyance> -> (sum)
+# idx  step             reads        writes  consumes  dims
+# ---  ---------------  -----------  ------  --------  ------------
+# 0    Primitive(adder) in_a, in_b   sum     -         () -> ()
+```
+
+`.summary()` is the first thing to reach for when a pipeline misbehaves.
+
+## Chain two steps
+
+The point of a `Conveyance` is composition. A second step reads
+the first step's output by binding to the same key.
+
+```python
+p1 = Primitive(adder, output_spec=('sum',))
+p2 = Primitive(adder, output_spec=('doubled',))
+
+# Step 1: sum = a + b
+i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+
+# Step 2: doubled = sum + sum
+i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+
+pipe = Conveyance([i1, i2], returns=('doubled',))
+pipe(in_a=10, in_b=5)
+# {'doubled': 30}
+```
+
+Step 2's `__read_map__={'a': 'sum', 'b': 'sum'}` pulls the same
+state key into both parameters of `adder`. The intermediate `sum`
+key is computed by step 1 and consumed by step 2; only `doubled`
+escapes because of `returns=('doubled',)`.
+
+This is the canonical example from the test suite — see
+`tests/test_core.py::test_pipeline_linear_flow`.
+
+## Where to next
+
+- You now have a function. To run it across a **grid** of inputs
+  without writing a `for` loop, see the
+  [Multiverse pipelines tutorial](multiverse-pipeline.qmd).
+- For recipes (extending an existing conveyance, naming pipelines,
+  filtering outputs), see [Compose pipelines](../how-to/compose-pipelines.qmd).
+- For the design rationale behind the named-dim model, see the
+  [design rationale](../explanation/design-rationale.qmd).

@@ -1,0 +1,245 @@
+---
+title: "Map and reduce over named dims"
+---
+
+**Problem:** evaluate an instruction across a grid of inputs, then
+optionally collapse one or more axes back down.
+
+`Map` fans out: it iterates a scalar primitive across one or more
+named dims and gathers the results into a `Batch`. `Reduce` fans
+in: it folds a `Batch` along one or more dims using a Python
+`Sequence[T] -> R` reducer.
+
+## Map over one dim
+
+```python
+from conveyant import Map, Primitive, State
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'item', 'b': 'param'})
+m = Map.over('item')(i)
+
+state = State(
+    schema={'item': int, 'param': int},
+    values={'item': [1, 2, 3], 'param': 10},
+)
+new_state = m.run(state)
+new_state.values['sum'].map['item']
+# {(1,): 11, (2,): 12, (3,): 13}
+```
+
+The state key `item` must be iterable; `param` is broadcast as a
+scalar. (`test_map_instruction_basic`.)
+
+## Map over multiple dims
+
+```python
+def mixer(a: int, b: int, c: int) -> tuple[int, int]:
+    return a + b, b + c
+
+p = Primitive(mixer, output_spec=('lsum', 'rsum'))
+i = p.bind()
+m = Map.over('a', 'b', 'c')(i)
+
+state = State(
+    schema={'a': int, 'b': int, 'c': int},
+    values={'a': [0, 1, 2], 'b': [10, 20], 'c': [100, 200]},
+)
+new_state = m.run(state)
+new_state.values['lsum'].map['a', 'b', 'c']
+new_state.values['rsum'].map['a', 'b', 'c']
+```
+
+`Map.over('a', 'b', 'c')` declares the outer iteration as a full
+outer product over `(a, b, c)`. Both outputs are batched against
+the full triple — even if their underlying functions only depend on
+a subset of the iterated dims.
+
+For per-output dim control (e.g. `lsum` over `(a, b)` only,
+`rsum` over `(b, c)`), construct the `DimSpec` directly. See
+`test_map_instruction_mixer` for the full pattern.
+
+### Variations
+
+- `Map.over` accepts both positional dims (`Map.over('a', 'b')`)
+  and rename pairs (`Map.over(item='i', param='j')`) when the
+  iterated state key and the algebraic dim name should differ.
+- Pass a custom `MapConfig` via `m.configure(...)` to change weave
+  type (how multiple iterables align), missing-state handling, etc.
+
+## Map inside vs outside a Conveyance
+
+The two forms below are algebraically equivalent and produce
+identical results:
+
+```python
+# A: each step gets its own minimal Map.
+inner_map = Conveyance([Map.over('in_a', 'in_b')(i1), m2], ...)
+
+# B: a single outer Map wraps the whole pipeline.
+inner_unmapped = Conveyance([i1, i2], returns=('sum_2',))
+outer = Map.over('in_a', 'in_b', 'in_c')(inner_unmapped)
+```
+
+In form (B), naive iteration would call `i1` once per `(a, b, c)`
+triple — wasteful when `i1` only depends on `(a, b)`. `conveyant`
+detects this via static analysis and **lifts** each step out to its
+minimal sub-iteration, so the engine evaluates the optimum number of
+times regardless of which form you wrote. See
+`tests/test_core.py::test_multiverse` and the [lift-out
+explanation](../explanation/lift-out.qmd).
+
+The practical guidance: write whichever form is clearest. Lift-out
+removes the performance cost of the more readable form.
+
+## Reduce along one dim
+
+```python
+from conveyant import Reduce
+
+m = Map.over('in_a', 'in_b')(i)
+r = Reduce.over('in_a', reducer=sum)(m)
+
+state = State(
+    schema={'in_a': int, 'in_b': int},
+    values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+)
+new_state = r.run(state)
+out = new_state.values['sum']
+out.dims                  # ('in_b',)
+out.slice(in_b=10)        # 36
+out.slice(in_b=20)        # 66
+```
+
+(`test_reduce_sum_along_single_dim`.) The `reducer` is any callable
+of the form `Sequence[T] -> R`; the stdlib `sum`, `min`, `max`, and
+`statistics.mean` all qualify.
+
+## Reduce along multiple dims
+
+List every dim to collapse. When every dim of the underlying
+`Batch` is collapsed, the result is a bare scalar — not an empty
+`Batch`.
+
+```python
+r = Reduce.over('in_a', 'in_b', reducer=sum)(m)
+
+state = State(
+    schema={'in_a': int, 'in_b': int},
+    values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+)
+new_state = r.run(state)
+new_state.values['sum']
+# 99       # plain int, not a Batch
+```
+
+(`test_reduce_full_collapse_returns_scalar`.) Custom reducers work
+the same way:
+
+```python
+def mean(xs):
+    return sum(xs) / len(xs)
+
+r = Reduce.over('in_a', 'in_b', reducer=mean)(m)
+```
+
+(`test_reduce_mean_along_two_dims`.)
+
+## Per-output reducer mapping
+
+When the inner instruction has multiple outputs and you need
+different reductions for each, pass a `Mapping[str, Reducer]`:
+
+```python
+from conveyant import DimSpec, NamedDimensions
+
+p = Primitive(mixer, output_spec=('lsum', 'rsum'))
+i = p.bind()
+m = Map.over('a', 'b', 'c')(i)
+
+r = Reduce(
+    inner=m,
+    spec=DimSpec(
+        inputs=NamedDimensions(dims={'lsum': 'a', 'rsum': 'b'}),
+        outputs=NamedDimensions.spec(),
+    ),
+    reducer={'lsum': sum, 'rsum': max},
+)
+
+state = State(
+    schema={'a': int, 'b': int, 'c': int},
+    values={'a': [1, 2, 3], 'b': [10, 20], 'c': [100]},
+)
+new_state = r.run(state)
+
+new_state.values['lsum'].dims  # {'b', 'c'} — 'a' collapsed by sum
+new_state.values['rsum'].dims  # {'a', 'c'} — 'b' collapsed by max
+```
+
+Two things worth noting:
+
+- The `DimSpec` is constructed manually here. `spec.inputs[k]`
+  declares which dim to collapse for output key `k`. Output keys
+  not listed in `spec.inputs` pass through unchanged.
+- A reducer mapping that omits an output key raises `KeyError` at
+  run time (`test_reduce_per_output_missing_reducer_raises`).
+
+(`test_reduce_per_output_reducer_mapping`.)
+
+### Variations
+
+- The `Reduce.over(...)` sugar always assigns the same
+  collapse-dims to every output. Use the manual `Reduce(...)`
+  constructor only when you need per-output control.
+- `Reduce` purity is inherited from `inner` — wrapping a
+  non-`STRICT` step does not change its purity flag.
+
+## Reduce composes inside a pipeline
+
+```python
+from conveyant import Conveyance
+
+pipeline = Conveyance(
+    [Reduce.over('in_a', reducer=sum)(Map.over('in_a', 'in_b')(i))],
+    returns=('sum',),
+    name='sum-by-b',
+)
+res = pipeline(in_a=[1, 2, 3], in_b=[10, 20])
+res['sum'].slice(in_b=10)  # 36
+```
+
+(`test_reduce_in_conveyance_pipeline`.)
+
+## When you do *not* need Map / Reduce
+
+If the underlying primitive already takes a list and returns a
+list (or already does its own reduction), wrapping it in a `Map` or
+`Reduce` is unnecessary — and even counterproductive. Example:
+
+```python
+def vector_in_vector_out(a: list[str]) -> list[str]:
+    return [x.upper() for x in a]
+
+p = Primitive(vector_in_vector_out, output_spec=('upper',))
+```
+
+`p` consumes a list and produces a list in one call. The trade-off:
+the engine has no way to know that the function iterates internally,
+so lift-out, partial dispatch, per-coord caching, and the rest of
+the dim-aware machinery do not apply. Reach for `Map` and `Reduce`
+whenever you want the engine's introspection — reach for an
+internally-iterating primitive only when the function genuinely
+fuses iteration with computation (e.g., a vectorized numerical
+kernel).
+
+## Where to next
+
+- [Compose pipelines](compose-pipelines.qmd) — building larger
+  Conveyances around your Map / Reduce nodes.
+- [Lift-out](../explanation/lift-out.qmd) — the rewrite that lets
+  you write the readable form without paying the iteration cost.
+- [Register an interpreter backend](register-interpreter.qmd) — to
+  swap the Python iteration for threadpool, JAX-vmap, or pydra.

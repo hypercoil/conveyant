@@ -1,0 +1,179 @@
+---
+title: "Compose pipelines"
+---
+
+**Problem:** chain primitives into a multi-step pipeline, extend an
+existing one with extra steps, and control which keys leave the
+public surface.
+
+## Build a multi-step Conveyance
+
+Each step is an `Instruction` produced by `Primitive.bind`. The
+`__read_map__` argument routes state keys to function parameters.
+The next step reads the previous step's output by referring to its
+declared output name.
+
+```python
+from conveyant import Conveyance, Primitive
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p1 = Primitive(adder, output_spec=('sum',))
+p2 = Primitive(adder, output_spec=('doubled',))
+
+i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+i2 = p2.bind(__read_map__={'a': 'sum', 'b': 'sum'})
+
+pipe = Conveyance([i1, i2], returns=('doubled',))
+pipe(in_a=10, in_b=5)
+# {'doubled': 30}
+```
+
+Lifted from `tests/test_core.py::test_pipeline_linear_flow`.
+
+### Variations
+
+- **Drop the `returns` filter** to expose every state key — you'll
+  see `in_a`, `in_b`, `sum`, and `doubled` in the result dict.
+- **Set `returns=()`** to expose nothing (useful for pipelines that
+  exist only for side-effects on a mutable backend; see
+  [State lens](state-lens.qmd)).
+- **Pass `name='my-pipe'`** for prettier diagnostics:
+
+  ```python
+  pipe = Conveyance([i1, i2], returns=('doubled',), name='my-pipe')
+  ```
+
+## Extend an existing Conveyance
+
+`with_pre` and `with_post` produce a new Conveyance with extra
+steps prepended or appended. The original is untouched.
+
+### Prepend a step
+
+```python
+base = Conveyance([i2], returns=('doubled',))
+extended = base.with_pre(i1)
+extended(in_a=10, in_b=5)
+# {'doubled': 30}
+```
+
+(`test_with_pre_prepends_steps`.)
+
+### Append a step
+
+```python
+base = Conveyance([i1], returns=('sum',))
+extended = base.with_post(i2)
+extended(in_a=10, in_b=5)
+# {'sum': 15}            # `returns` preserved!
+```
+
+By default `with_post` *preserves* the existing `returns` filter —
+the appended step computes `doubled` but the public surface still
+exposes only `sum`.
+
+### Override returns
+
+When the appended step is the new public output, override
+`returns`:
+
+```python
+extended = base.with_post(i2, returns=('doubled',))
+extended(in_a=10, in_b=5)
+# {'doubled': 30}
+```
+
+(`test_with_post_overrides_returns`.)
+
+### Clear the returns filter
+
+Pass `returns=None` to expose every state key (useful when
+debugging or when handing the result to a `StateLens`):
+
+```python
+extended = base.with_post(returns=None)
+extended(in_a=10, in_b=5)
+# {'in_a': 10, 'in_b': 5, 'sum': 15}
+```
+
+(`test_with_post_returns_none_clears_filter`.)
+
+### Variations
+
+- `with_pre` accepts the same `returns=...` keyword, with the same
+  semantics.
+- Both methods accept multiple instructions:
+  `base.with_post(step_a, step_b, step_c, returns=('final',))`.
+
+## Filter outputs with `returns`
+
+`returns` is a `Sequence[str] | None`:
+
+| value          | meaning                                  |
+|----------------|------------------------------------------|
+| `('k1', 'k2')` | expose only those keys                   |
+| `None`         | expose every state key                   |
+| omitted        | same as `None` (no filter)               |
+
+The filter applies at call time. Internally every state key is
+still computed and visible to subsequent steps; `returns` only
+shapes the dict that `__call__` hands back.
+
+## Inspect a pipeline
+
+`.summary()` renders an aligned table — the first thing to reach
+for when a pipeline misbehaves:
+
+```python
+print(pipe.summary())
+# my-pipe -> (doubled)
+# idx  step              reads        writes   consumes  dims
+# ---  ----------------  -----------  -------  --------  ---------
+# 0    Primitive(adder)  in_a, in_b   sum      -         () -> ()
+# 1    Primitive(adder)  sum, sum     doubled  -         () -> ()
+```
+
+Columns:
+
+- **idx** — step position
+- **step** — the node label (`Primitive(name)`, `Map`, `Reduce`,
+  nested `Conveyance`)
+- **reads** — state keys this step pulls from
+- **writes** — output schema keys
+- **consumes** — keys this step removes from state after running
+- **dims** — the per-step `dim_spec`, in compact form
+
+(`test_conveyance_summary_renders_table`.)
+
+### Variations
+
+- `pipe.signature.parameters` — the full call signature including
+  Python types.
+- `pipe.dim_spec` — the algebraic dim spec; relevant once you wrap
+  the conveyance in a `Map` or `Reduce`.
+- `pipe.composed_doc()` — concatenates each primitive's docstring
+  into a single block; auto-spliced onto `pipe.__doc__`.
+
+## Naming for diagnostics
+
+A `name=` argument is a good idea on any pipeline you'll inspect
+later:
+
+```python
+pipe = Conveyance([i1, i2], returns=('doubled',), name='compute-doubled')
+pipe.name        # 'compute-doubled'
+pipe.summary()   # header reads "compute-doubled -> (doubled)"
+```
+
+`name` is purely informational; it has no runtime effect. Without
+a name the summary header reads `<Conveyance>`.
+
+## Where to next
+
+- [Map and reduce over named dims](map-and-reduce.qmd) — adding
+  iteration and reduction nodes to a pipeline.
+- [State lens](state-lens.qmd) — typed access to the result dict.
+- [Compose dims explainer](../explanation/dim-algebra.qmd) — how
+  `Conveyance` composes dim specs across steps.

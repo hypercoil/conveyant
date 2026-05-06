@@ -1,0 +1,200 @@
+---
+title: "Multiverse pipelines"
+---
+
+You have a function `f(a, b, c)`. You want to evaluate it on every
+combination from grids of `a`, `b`, and `c` — and then collapse the
+result along one axis. Without `conveyant` you'd write three
+nested `for` loops, manage indices by hand, and lose all
+introspection along the way.
+
+This tutorial shows how `Map` and `Reduce` turn that pattern into
+two declarative wrappers around a normal scalar primitive.
+
+## The shape of the problem
+
+Take the `adder` from the [Getting started
+tutorial](getting-started.qmd):
+
+```python
+from conveyant import Primitive
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'item', 'b': 'param'})
+```
+
+The instruction `i` reads two scalars from state. To evaluate it
+across a list of `item` values while broadcasting a single `param`,
+you wrap it in a `Map`.
+
+## Map over one dim
+
+```python
+from conveyant import Map, State
+
+m = Map.over('item')(i)
+
+state = State(
+    schema={'item': int, 'param': int},
+    values={'item': [1, 2, 3], 'param': 10},
+)
+new_state = m.run(state)
+new_state.values['sum'].map['item']
+# {(1,): 11, (2,): 12, (3,): 13}
+```
+
+`Map.over('item')` says: "iterate the state key `item`; broadcast
+everything else." The result is a `Batch` keyed by `('item',)`.
+
+This is `tests/test_core.py::test_map_instruction_basic`.
+
+## Map over multiple dims
+
+For two iteration axes, list them all:
+
+```python
+def mixer(a: int, b: int, c: int) -> tuple[int, int]:
+    return a + b, b + c
+
+p = Primitive(mixer, output_spec=('lsum', 'rsum'))
+i = p.bind()
+m = Map.over('a', 'b', 'c')(i)
+
+state = State(
+    schema={'a': int, 'b': int, 'c': int},
+    values={'a': [0, 1, 2], 'b': [10, 20], 'c': [100, 200]},
+)
+new_state = m.run(state)
+```
+
+`new_state.values['lsum']` and `new_state.values['rsum']` are both
+`Batch` objects keyed on the full `(a, b, c)` outer product —
+twelve coordinates each.
+
+For a finer-grained spec (one output depends on `(a, b)` only,
+another on `(b, c)`), construct the `DimSpec` directly. See
+`test_map_instruction_mixer` for the full pattern.
+
+## Working with a Batch
+
+Once you have a `Batch`, three patterns cover most needs:
+
+```python
+b = new_state.values['lsum']
+
+# 1. Dict-style access keyed by the dims you ask about.
+b.map['a', 'b']
+# {(0, 10): 10, (1, 10): 11, ..., (2, 20): 22}
+
+# 2. Slice along one or more dims; partial slices return a sub-Batch.
+sub = b.slice(a=1)
+# Batch with dims ('b',), values for a=1
+
+# 3. Iterate (coord_dict, value) pairs.
+for coord, value in b:
+    ...
+```
+
+Slicing with every dim returns a scalar; slicing with a missing
+coordinate returns `None`; partial slices return a smaller `Batch`.
+
+## Map over a Conveyance
+
+`Map` doesn't only wrap individual instructions — it wraps any
+`InstructionProtocol`, including a `Conveyance`. This is the
+multiverse pattern that gave the tutorial its name.
+
+```python
+from conveyant import Conveyance
+
+p1 = Primitive(adder, output_spec=('sum_1',))
+i1 = p1.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+p2 = Primitive(adder, output_spec=('sum_2',))
+i2 = p2.bind(__read_map__={'a': 'sum_1', 'b': 'in_c'})
+
+# Wrap the whole pipeline in one outer Map.
+inner = Conveyance([i1, i2], returns=('sum_2',))
+top = Conveyance(
+    [Map.over('in_a', 'in_b', 'in_c')(inner)],
+    returns=('sum_2',),
+)
+result = top(in_a=[0, 1, 2], in_b=[0, 10, 20], in_c=[0, 100, 200])
+result['sum_2'].map['in_a', 'in_b', 'in_c']
+# {(0, 0, 0): 0, (0, 0, 100): 100, ..., (2, 20, 200): 222}
+```
+
+The above is **case 4** from `test_multiverse`. Naively, a Map of
+size 27 around a two-step pipeline would call `i1` 27 times — but
+`i1` only depends on `(in_a, in_b)`, so 9 of those calls are
+redundant.
+
+`conveyant` automatically detects this and rewrites the tree so
+each step runs over its minimal sub-iteration: `i1` runs 9 times,
+`i2` runs 27 times. **Case 1** of the same test (where you wrap
+the inner steps individually with their minimal dims) achieves the
+same call count by construction. The rewrite is called **lift-out**;
+all four algebraically equivalent forms in `test_multiverse` land
+on the same optimal cost.
+
+For a deeper look, see the [lift-out
+explanation](../explanation/lift-out.qmd).
+
+## Reduce: collapse a dim
+
+Reducing is the structural inverse of mapping: it takes a `Batch`
+and folds one or more dims away.
+
+```python
+from conveyant import Reduce
+
+reduced = Reduce.over('in_a', reducer=sum)(m)
+
+state = State(
+    schema={'in_a': int, 'in_b': int},
+    values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+)
+new_state = reduced.run(state)
+out = new_state.values['sum']
+out.dims         # ('in_b',)
+out.slice(in_b=10)  # (1+10) + (2+10) + (3+10) = 36
+out.slice(in_b=20)  # 66
+```
+
+`Reduce.over('in_a', reducer=sum)` collapses the `in_a` dim on
+every output; `reducer` is any `Sequence[T] -> R`. See
+`test_reduce_sum_along_single_dim`.
+
+## Combining into a pipeline
+
+Map and Reduce compose with everything else. A four-line pipeline
+that grids over two dims and then averages along one:
+
+```python
+def mean(xs):
+    return sum(xs) / len(xs)
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+m = Map.over('in_a', 'in_b')(i)
+r = Reduce.over('in_a', reducer=mean)(m)
+pipe = Conveyance([r], returns=('sum',), name='mean-by-b')
+
+pipe(in_a=[1, 2, 3], in_b=[10, 20])
+# {'sum': Batch(dims=('in_b',), ...)}
+```
+
+## Where to next
+
+- For more reduction recipes (per-output reducers, full collapse to
+  a scalar, manual `DimSpec`), see [Map and reduce over named
+  dims](../how-to/map-and-reduce.qmd).
+- To extend an existing conveyance with `with_pre`/`with_post`, see
+  [Compose pipelines](../how-to/compose-pipelines.qmd).
+- To plug in a non-default execution backend (threadpool, JAX,
+  pydra), see [Register an interpreter
+  backend](../how-to/register-interpreter.qmd).
+- For the algebra under the hood, see the [dim
+  algebra](../explanation/dim-algebra.qmd) explainer.

@@ -1,0 +1,317 @@
+---
+title: "Register an interpreter backend"
+---
+
+**Problem:** swap the default Python iteration loop for an
+alternative — a threadpool, JAX `vmap`, a pydra `MapNode`, a remote
+worker — without rewriting your pipeline.
+
+`conveyant` exposes an interpreter seam at every executable node
+(`Primitive`, `Map`, `Reduce`, `Conveyance`). A backend is a
+callable registered under a string key; you select it by setting
+`state.context['interpreter']` to that key. Anything not registered
+falls through to the vanilla runtime.
+
+For the design rationale, see the [design
+rationale](../explanation/design-rationale.qmd).
+
+## The seam in one paragraph
+
+Each node carries a `dispatch` table — `Mapping[str, Backend]` —
+keyed by interpreter name. `node.with_dispatch(key, backend)` returns
+a new node with the registered entry. At call time, the node looks up
+`state.context['interpreter']` (default: `'default'`); if the key is
+present in `dispatch`, that backend takes the full `(node, state) ->
+state` contract. Otherwise the node falls back to its
+`default_run`.
+
+## Primitive-level dispatch
+
+The simplest case: register an alternative implementation of a
+single function. Useful when the same logic can run on CPU or GPU,
+in pure Python or as a precompiled kernel.
+
+```python
+from conveyant import Primitive
+
+def adder(a: int, b: int) -> int:
+    return a + b
+
+def alternative(a: int, b: int) -> int:
+    return a * b  # imagine a fast multiplier kernel here
+
+p = (
+    Primitive(adder, output_spec=('sum',))
+    .with_dispatch('mock', alternative)
+)
+
+p(a=2, b=3)                              # {'sum': 5}   (default fn)
+p(a=2, b=3, __interpreter__='mock')      # {'sum': 6}   (dispatch entry)
+p(a=2, b=3, __interpreter__='nope')      # {'sum': 5}   (unknown → fallback)
+```
+
+Two contracts:
+
+- `__interpreter__` is a reserved kwarg threaded by `Instruction`
+  from `state.context`. You almost never pass it directly when calling
+  a `Primitive` standalone — instead set the context on `State`, and
+  the instruction wires it through.
+- `with_dispatch` returns a **new** primitive; the original's
+  `dispatch` is untouched (`test_primitive_with_dispatch_returns_copy`).
+
+(`test_primitive_with_dispatch_routes_via_interpreter`.)
+
+## Map-level dispatch: a threadpool backend
+
+The most useful demonstration. The default `Map.run` iterates the
+inner instruction sequentially, one outer coordinate at a time. A
+threadpool backend dispatches each iteration concurrently — and it
+only takes ~10 lines, because `Map` exposes two public hooks
+(`assemble_outputs` and `finalize_state`) that handle the
+boilerplate.
+
+```python
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from conveyant import Map, Primitive, State
+
+seen_threads: set[int] = set()
+seen_lock = threading.Lock()
+
+def slow_adder(a: int, b: int) -> int:
+    with seen_lock:
+        seen_threads.add(threading.get_ident())
+    return a + b
+
+def threaded_backend(map_node, state):
+    # 1. Iterate the state cursor: each (coords_mapping, slc) is one
+    #    outer coordinate's input slice.
+    pairs = list(state.cursor(
+        map_spec=map_node.spec, map_config=map_node.cfg,
+    ))
+    # 2. Submit each inner call to a worker thread.
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [
+            (cm, ex.submit(
+                map_node.instruction._run_no_update, slc,
+            ))
+            for cm, slc in pairs
+        ]
+        per_coord = [(cm, fut.result()[1]) for cm, fut in futs]
+    # 3. Use the public helper to collect outputs into Batches.
+    update = map_node.assemble_outputs(per_coord)
+    # 4. Use the public helper to merge into the final state.
+    return map_node.finalize_state(state, update)
+
+p = Primitive(slow_adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+m = Map.over('in_a', 'in_b')(i).with_dispatch('threads', threaded_backend)
+
+base = State(
+    schema={}, values={'in_a': [1, 2, 3, 4], 'in_b': [10, 20, 30, 40]},
+)
+result = m.run(base.with_context(interpreter='threads'))
+result.values['sum'].slice(in_a=1, in_b=10)   # 11
+```
+
+Walk-through:
+
+1. `state.cursor(...)` is the engine's iterator over outer
+   coordinates. It yields `(coord_mapping, sliced_state)` pairs.
+   The same iterator the default loop uses.
+2. `map_node.instruction._run_no_update(slc)` runs the inner
+   instruction on a single slice and returns the outputs without
+   merging them back into state. This is the unit of work to
+   parallelize.
+3. `assemble_outputs` is a public helper that takes the
+   `[(coord, outputs), ...]` list and returns `dict[str, Batch]` —
+   one Batch per output key, keyed by the Map's outer dims.
+4. `finalize_state` consumes the inner's read keys and merges the
+   update into the state, returning the final `State`.
+
+A backend that does **not** use these helpers has to reimplement
+both — Batch dim resolution, residual-dim handling for inner
+Batches, and the consume-and-update tail. The helpers exist
+specifically to make the ~10-line backend possible.
+
+(`test_map_concurrent_threadpool_backend`.)
+
+## Reduce-level dispatch
+
+Two patterns. The simpler one delegates back to `default_run` after
+recording or transforming something:
+
+```python
+def echo_backend(reduce_node, state):
+    print(f'reducing {reduce_node!r}')
+    return reduce_node.default_run(state)
+
+r = Reduce.over('in_a', reducer=sum)(m).with_dispatch('mock', echo_backend)
+```
+
+(`test_reduce_dispatch_replaces_run`.)
+
+The richer pattern uses `reduce_outputs` — the public helper that
+applies the per-key reducer to a precomputed inner output. Useful
+when your backend computes the inner result via something other
+than the default Python loop (e.g., a fused kernel):
+
+```python
+def fused_backend(reduce_node, state):
+    state, outputs = reduce_node.inner._run_no_update(state)
+    # Backend computed `outputs` however it wants; pass through the
+    # public reducer helper to apply per-key reduction.
+    reduced = reduce_node.reduce_outputs(outputs)
+    return state.update(
+        reduced, schema=reduce_node.signature.output_schema,
+    )
+
+r = Reduce.over('in_a', reducer=sum)(m).with_dispatch('fused', fused_backend)
+```
+
+(`test_reduce_dispatch_via_reduce_outputs_helper`.)
+
+## Conveyance-level dispatch
+
+A Conveyance backend takes the full `(conveyance, state) -> state`
+contract and can do anything from tracing to routing the entire
+pipeline at a remote worker.
+
+```python
+from conveyant import Conveyance, Instruction, Primitive
+
+log: list[str] = []
+
+def trace_backend(conv, state):
+    log.append(f'enter:{conv.name or "?"}')
+    return conv.default_run(state)
+
+p = Primitive(adder, output_spec=('sum',))
+i = p.bind(__read_map__={'a': 'in_a', 'b': 'in_b'})
+c = Conveyance(
+    [i], returns=('sum',), name='c',
+).with_dispatch('trace', trace_backend)
+
+state = State(
+    schema={}, values={'in_a': 1, 'in_b': 2},
+).with_context(interpreter='trace')
+result = c.run(state)
+log              # ['enter:c']
+result.values['sum']  # 3
+```
+
+(`test_conveyance_dispatch_replaces_run`.)
+
+## Selecting the backend
+
+Backends are selected by a single context key on `State`:
+
+```python
+state = state.with_context(interpreter='threads')
+```
+
+`with_context` returns a new `State` with the merged context;
+existing entries survive unless overwritten:
+
+```python
+state = State.empty()
+state = state.with_context(interpreter='mock')
+state = state.with_context(device='gpu0')
+state.context  # {'interpreter': 'mock', 'device': 'gpu0'}
+```
+
+The `interpreter` key is propagated through `update`, `consume`,
+`slice`, and `project` so a deep pipeline keeps using the same
+backend. (`test_state_context_propagates_through_update_consume_slice`.)
+
+`State.empty()` defaults to `interpreter='default'` (the
+`DEFAULT_INTERPRETER` constant); this is what every node falls back
+to when no dispatch entry matches.
+
+## Partial coverage is fine
+
+You do not need to register on every node type. A backend that
+provides a Map dispatch but no Reduce dispatch leaves the Reduce
+running its vanilla path:
+
+```python
+m = Map.over('in_a', 'in_b')(i).with_dispatch('partial', map_backend)
+r = Reduce.over('in_a', reducer=sum)(m)   # no dispatch on Reduce
+
+state = State(
+    schema={}, values={'in_a': [1, 2, 3], 'in_b': [10, 20]},
+).with_context(interpreter='partial')
+
+new_state = r.run(state)
+# Map ran via the registered backend; Reduce ran vanilla.
+```
+
+(`test_dispatch_falls_back_for_unregistered_interpreter`.) This is
+deliberate: a JAX backend only needs to register where the
+default's runtime semantics don't match — it can leave the rest of
+the tree unchanged.
+
+## Lift-out: fires before backends pre-empt it
+
+Lift-out is an algebraic optimization specific to the default
+Python runtime. It rewrites a wrapping `Map(Conveyance(...))` so
+each step iterates only its minimal sub-iteration. JAX-vmap, pydra
+`MapNode`, and other tree-shaped backends want the **unlifted**
+shape so their own analysis sees the original Conveyance.
+
+For that reason, `Map.run` checks `dispatch` *before* applying
+lift-out:
+
+```python
+# Pseudocode for Map.run resolution order
+backend = self.dispatch.get(state.interpreter)
+if backend is not None:
+    return backend(self, state)        # backend wins, lift-out skipped
+if self._lifted is not self:
+    return self._lifted.run(state)     # lift-out applies
+return self.default_run(state)          # vanilla loop
+```
+
+A backend that **wants** lift-out can opt in by calling it itself:
+
+```python
+from conveyant import lift_out
+
+def my_backend(map_node, state):
+    return lift_out(map_node).run(state)
+```
+
+(`test_dispatch_lift_out_bypassed_by_backend`.)
+
+## Backend authoring checklist
+
+When writing a backend, decide which level of the seam you need:
+
+| level         | scope                                         |
+|---------------|-----------------------------------------------|
+| `Primitive`   | a single function — alternative kernel        |
+| `Instruction` | reads state via the inferred `interpreter` —  |
+|               | inherits whatever `Primitive.dispatch` says   |
+| `Map`         | iteration strategy (concurrency, vectorize)   |
+| `Reduce`      | reduction strategy (fused kernel, distributed)|
+| `Conveyance`  | full pipeline orchestration (remote, trace)   |
+
+Then:
+
+1. Write a callable matching that level's signature
+   (`(node, state) -> state`).
+2. Use `default_run`, `assemble_outputs`, `finalize_state`,
+   `reduce_outputs`, and the `state.cursor` iterator instead of
+   reimplementing them.
+3. Register it via `node.with_dispatch(key, backend)` and select it
+   via `state.with_context(interpreter=key)`.
+
+## Where to next
+
+- [Map and reduce over named dims](map-and-reduce.qmd) — the
+  default semantics your backend is replacing.
+- [Lift-out](../explanation/lift-out.qmd) — what the rewrite does
+  and why backends bypass it.
+- [Design rationale](../explanation/design-rationale.qmd) — the
+  philosophy behind the interpreter seam.
