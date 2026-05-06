@@ -70,12 +70,25 @@ class ResolvedIncompleteStateHandler(str, Enum):
 class PrimitivePurity(str, Enum):
     """How a ``Primitive`` interacts with reference-typed inputs.
 
+    .. warning::
+
+       **PURITY CONTRACTS ARE NOT CURRENTLY ENFORCED AT RUNTIME.**
+       As of Phase 2.3, ``PrimitivePurity`` is *queryable* metadata
+       (``Primitive.purity``, ``Instruction.purity``,
+       ``Conveyance.purity``) but no runtime check verifies that a
+       ``STRICT``-flagged primitive leaves its inputs untouched, and
+       ``MUTATING`` does not raise the diagnostic described below.
+       The flag exists today to feed the Phase 2.1 lift-out gate
+       (only ``STRICT`` prefixes are safe to lift). The descriptions
+       below capture the *intended* future contract; do not rely on
+       any runtime guarantee until that landing.
+
     - ``STRICT``: the primitive does not mutate its inputs and may
       be safely cached, lifted, or evaluated by an alternative
       interpreter. This is the default and is what every Phase 1
       primitive implicitly satisfied.
     - ``REF``: the primitive may mutate its inputs by design (e.g.
-      ``pyvista.Plotter`` threading). The runtime suppresses the
+      ``pyvista.Plotter`` threading). The runtime would suppress the
       implicit-mutation diagnostic, and lift-out skips the step.
     - ``MUTATING``: same as ``REF`` plus a runtime diagnostic when a
       shallow check detects that an input value's identity was
@@ -88,14 +101,23 @@ class PrimitivePurity(str, Enum):
 
 
 class ImplicitMutationWarning(UserWarning):
-    """Emitted by ``MUTATING`` primitives when an input is mutated.
+    """Reserved for ``MUTATING`` primitives that mutate an input.
 
-    The mutation is correct for ``MUTATING`` primitives by contract,
-    but downstream consumers need to know which state key was
-    affected so they can decide whether to mark themselves as
-    consumers, declare the value as an output, or relax their own
-    purity. ``STRICT`` primitives never see this diagnostic; ``REF``
-    primitives suppress it by design.
+    .. warning::
+
+       **THIS WARNING IS CURRENTLY NEVER EMITTED.** It exists as a
+       reserved category so downstream libraries can register
+       filters / promotions ahead of the runtime check landing. The
+       paragraph below describes the *aspirational* semantics; no
+       code in ``conveyant`` raises this warning today.
+
+    *Aspirational semantics:* the mutation is correct for
+    ``MUTATING`` primitives by contract, but downstream consumers
+    need to know which state key was affected so they can decide
+    whether to mark themselves as consumers, declare the value as
+    an output, or relax their own purity. ``STRICT`` primitives
+    would never see this diagnostic; ``REF`` primitives would
+    suppress it by design.
     """
 
 
@@ -160,6 +182,9 @@ class PrimitiveConfig:
     indeterminate_output_spec_handler: IndeterminateOutputSpecHandler = (
         IndeterminateOutputSpecHandler.FALLBACK
     )
+    # NOTE — NOT ENFORCED: see ``PrimitivePurity``. Today this
+    # flag is queryable metadata only; it does not gate runtime
+    # behavior beyond what Phase 2.1 lift-out will consult.
     purity: PrimitivePurity = PrimitivePurity.STRICT
     meta: bool = False
 
@@ -180,6 +205,18 @@ class MapConfig:
     resolved_incomplete_state_handler: ResolvedIncompleteStateHandler = (
         ResolvedIncompleteStateHandler.SKIP
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class ReduceConfig:
+    """Configuration for ``Reduce``.
+
+    Currently a placeholder for future tuning hooks (associative
+    tree-reduction, parallel dispatchers, partial-reduce policies).
+    Frozen by design — the runtime semantics are fixed.
+    """
+
+    pass
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1132,6 +1169,61 @@ class State:
             yield mapping, self.slice(**mapping)
 
 
+class StateLens:
+    """Typed accessor over ``State.values``.
+
+    Provides attribute-style access to state keys. Subclass with
+    type annotations to declare expected keys for IDE/type-checker
+    support::
+
+        class HyveLens(StateLens):
+            plotter: Plotter
+            camera: Camera
+
+        lens = HyveLens(state)
+        plotter = lens.plotter  # = state.values['plotter']
+
+    The base class makes no structural demands — every state key is
+    reachable. Subclasses' annotations are advisory; they are *not*
+    enforced at construction time, since ``State`` keys are populated
+    by primitives during a run and a lens is often instantiated over
+    a partial state.
+    """
+
+    __slots__ = ('_state',)
+
+    def __init__(self, state: State) -> None:
+        object.__setattr__(self, '_state', state)
+
+    @property
+    def state(self) -> State:
+        return self._state
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith('_'):
+            raise AttributeError(name)
+        try:
+            return self._state.values[name]
+        except KeyError as e:
+            raise AttributeError(
+                f'{type(self).__name__!s} has no key {name!r}; '
+                f'available: {sorted(self._state.values)}'
+            ) from e
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(
+            'StateLens is read-only; produce a new State via '
+            '``state.update(...)`` instead.'
+        )
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._state.values
+
+    def __repr__(self) -> str:
+        keys = ', '.join(sorted(self._state.values))
+        return f'{type(self).__name__}({keys})'
+
+
 @dataclasses.dataclass(frozen=True)
 class BatchLevels:
     batch: Batch
@@ -1806,6 +1898,223 @@ class Map:
         )
         return state
 
+    def _run_no_update(
+        self, state: State,
+    ) -> tuple[State, Mapping[str, Any]]:
+        """Run and return ``(state_minus_outputs, outputs)``.
+
+        Mirrors ``Conveyance._run_no_update`` so that a wrapping
+        node (``Reduce``, another ``Map``, ...) can intercept the
+        Map's output Batches before they land in state.
+        """
+        new_state = self.run(state)
+        result = {
+            k: v
+            for k, v in new_state.values.items()
+            if k in self.signature.output_schema
+        }
+        return new_state.consume(result.keys()), result
+
+
+Reducer = Callable[[Sequence[Any]], Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class Reduce:
+    """Collapse named dims off an inner instruction's outputs.
+
+    ``Reduce`` is the structural counterpart of ``Map``: where Map
+    *fans out* a scalar primitive across an iteration dim, Reduce
+    *fans in* — the inner runs once, and Reduce groups its
+    per-coord output values along the dim(s) declared in ``spec``,
+    applying ``reducer`` to each group.
+
+    Why a first-class node when one could write a reducer-shaped
+    primitive (``inputs={x: 'i'}, outputs={y: ()}``)? Three reasons:
+
+    1. ``dim_spec`` declares which dim is collapsed in the algebra,
+       so lift-out and other engine analyses can reason about it.
+    2. The runtime handles partial reductions on multi-dim Batches
+       (group by retained coords) — a hand-rolled primitive would
+       have to reimplement that.
+    3. ``reducer`` is just ``Sequence[T] -> R``; no Primitive
+       wrapping or Batch unpacking inside user code.
+
+    Parameters
+    ----------
+    inner : InstructionProtocol
+        Produces the Batch(es) to reduce.
+    spec : DimSpec
+        ``spec.inputs[k]`` declares the dims to collapse for output
+        key ``k``. ``spec.outputs`` is informational; ``dim_spec`` is
+        derived via ``collapse_dims``. Output keys not in
+        ``spec.inputs`` are passed through unchanged.
+    reducer : Reducer | Mapping[str, Reducer]
+        A single callable applied to every output's gathered
+        values, or a per-output mapping. ``Sequence[T] -> R``.
+    cfg : ReduceConfig
+        Reserved for future tuning. Defaults to ``ReduceConfig()``.
+    """
+
+    inner: InstructionProtocol
+    spec: DimSpec
+    reducer: Reducer | Mapping[str, Reducer]
+    cfg: ReduceConfig = dataclasses.field(
+        default_factory=ReduceConfig,
+    )
+
+    @classmethod
+    def over(
+        cls,
+        *dims: str,
+        reducer: Reducer | Mapping[str, Reducer],
+    ) -> Callable[['InstructionProtocol'], 'Reduce']:
+        """Sugar: collapse ``dims`` on every output of ``inner``.
+
+        Mirrors ``Map.over`` — usage::
+
+            r = Reduce.over('subject', reducer=mean)(inner)
+
+        is equivalent to constructing a ``Reduce`` whose ``spec``
+        declares those dims as collapsed for every output of
+        ``inner.signature.output_schema``.
+        """
+
+        def _reduce(
+            instruction: 'InstructionProtocol',
+        ) -> 'Reduce':
+            output_vars = tuple(
+                instruction.signature.output_schema.keys()
+            )
+            collapse_per_out = (
+                dims[0] if len(dims) == 1 else tuple(dims)
+            )
+            spec = DimSpec(
+                inputs=NamedDimensions(
+                    dims={k: collapse_per_out for k in output_vars}
+                ),
+                outputs=NamedDimensions(
+                    dims={k: () for k in output_vars},
+                ),
+            )
+            return cls(
+                inner=instruction, spec=spec, reducer=reducer,
+            )
+
+        return _reduce
+
+    @cached_property
+    def _raw_signature(self) -> PrimitiveSignature:
+        return _raw_signature_of(self.inner)
+
+    @cached_property
+    def signature(self) -> PrimitiveSignature:
+        # The reduced output is rank-reduced (or scalar), so we
+        # *do not* wrap with ``Sequence[T]`` — the public schema
+        # remains the inner's output type. Inputs may still be
+        # dim-bearing relative to the residual ``dim_spec``.
+        return _annotate_with_dim_spec(
+            self._raw_signature, self.dim_spec,
+        )
+
+    @property
+    def __signature__(self) -> inspect.Signature:
+        return self.signature.signature
+
+    @property
+    def __dim_spec__(self) -> DimSpec:
+        return self.dim_spec
+
+    @cached_property
+    def dim_spec(self) -> DimSpec:
+        return collapse_dims(self.inner.dim_spec, self.spec)
+
+    @property
+    def consumes(self) -> set[str]:
+        return self.inner.consumes
+
+    @property
+    def composition_parameter_order(self) -> CompositionParameterOrder:
+        return self.inner.composition_parameter_order
+
+    @property
+    def purity(self) -> PrimitivePurity:
+        return self.inner.purity
+
+    def configure(self, **params) -> 'Reduce':
+        cfg = ReduceConfig(**params)
+        return dataclasses.replace(self, cfg=cfg)
+
+    def _reducer_for(self, key: str) -> Reducer:
+        if isinstance(self.reducer, Mapping):
+            try:
+                return self.reducer[key]
+            except KeyError as e:
+                raise KeyError(
+                    f"No reducer registered for output key {key!r}; "
+                    f"available: {sorted(self.reducer)}"
+                ) from e
+        return self.reducer
+
+    def _collapsed_for(self, key: str) -> tuple[str, ...]:
+        v = self.spec.inputs.dims.get(key, ())
+        if isinstance(v, str):
+            return (v,) if v else ()
+        return tuple(v)
+
+    def _reduce_one(
+        self, value: Any, collapse: tuple[str, ...], key: str,
+    ) -> Any:
+        if not collapse:
+            return value
+        if not isinstance(value, Batch):
+            # Nothing to collapse over; reducer not applicable.
+            return value
+        applicable = tuple(d for d in collapse if d in value.dims)
+        if not applicable:
+            return value
+        retained = tuple(
+            d for d in value.dims if d not in applicable
+        )
+        reducer = self._reducer_for(key)
+        if not retained:
+            return reducer(list(value.values))
+        retained_idx = [
+            value.dims.index(d) for d in retained
+        ]
+        groups: dict[tuple[Any, ...], list[Any]] = {}
+        for coord, val in zip(value.coords, value.values):
+            gkey = tuple(coord[i] for i in retained_idx)
+            groups.setdefault(gkey, []).append(val)
+        new_coords = list(groups.keys())
+        new_values = [reducer(g) for g in groups.values()]
+        return Batch(
+            dims=retained,
+            coords=new_coords,
+            values=new_values,
+        )
+
+    def _run_no_update(
+        self, state: State,
+    ) -> tuple[State, Mapping[str, Any]]:
+        state, outputs = self.inner._run_no_update(state)
+        reduced: dict[str, Any] = {}
+        for k, v in outputs.items():
+            reduced[k] = self._reduce_one(
+                v, self._collapsed_for(k), k,
+            )
+        return state, reduced
+
+    def run(self, state: State) -> State:
+        state, reduced = self._run_no_update(state)
+        return state.update(
+            reduced,
+            schema=self.signature.output_schema,
+        )
+
+    def __repr__(self) -> str:
+        return f'Reduce({_node_label(self.inner)})'
+
 
 def compose_signature(
     lhs: PrimitiveSignature,
@@ -2050,6 +2359,46 @@ def embed_dims(outer: DimSpec, inner: DimSpec) -> DimSpec:
 
     return DimSpec(
         inputs=NamedDimensions(new_inputs),
+        outputs=NamedDimensions(new_outputs),
+    )
+
+
+def collapse_dims(inner: DimSpec, spec: DimSpec) -> DimSpec:
+    """Remove ``spec``-declared dims from ``inner``'s outputs.
+
+    Dual to ``embed_dims``: where embed concatenates the outer's
+    iteration dims onto the inner's outputs, ``collapse_dims``
+    *strips* dims off the inner's outputs to model a reduction.
+
+    ``spec.inputs[k]`` is the tuple of dim names being collapsed for
+    output key ``k``; the resulting ``DimSpec.outputs[k]`` is
+    whatever remains of ``inner.outputs[k]`` after those dims are
+    dropped. Inputs are passed through unchanged — Reduce gates the
+    inner's outputs, not its inputs.
+
+    Output keys not declared in ``spec.inputs`` are left untouched.
+    Dims declared in ``spec.inputs[k]`` that are not present in
+    ``inner.outputs[k]`` are silently ignored (no-op for that key).
+    """
+
+    def _as_tuple(v: str | tuple[str, ...]) -> tuple[str, ...]:
+        if isinstance(v, str):
+            return (v,) if v else ()
+        return tuple(v)
+
+    new_outputs: dict[str, str | tuple[str, ...]] = {}
+    for k, dims in inner.outputs.dims.items():
+        collapse_t = _as_tuple(spec.inputs.dims.get(k, ()))
+        dims_t = _as_tuple(dims)
+        residual = tuple(d for d in dims_t if d not in collapse_t)
+        if not residual:
+            new_outputs[k] = ()
+        elif len(residual) == 1:
+            new_outputs[k] = residual[0]
+        else:
+            new_outputs[k] = residual
+    return DimSpec(
+        inputs=inner.inputs,
         outputs=NamedDimensions(new_outputs),
     )
 
