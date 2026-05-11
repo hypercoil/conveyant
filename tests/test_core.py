@@ -2446,3 +2446,94 @@ def test_map_assemble_outputs_returns_batches_for_default():
         via_helper['sum'].map['in_a', 'in_b']
         == via_default['sum'].map['in_a', 'in_b']
     )
+
+
+# ---------------------------------------------------------------------------
+# Batch.along / Batch.positional sugar
+# ---------------------------------------------------------------------------
+
+
+def test_batch_along_builds_paired_batch():
+    """``Batch.along`` pairs explicit hashable coords with values."""
+    coords = ['lateral', 'medial', 'dorsal']
+    values = [object(), object(), object()]
+    b = Batch.along('view', coords, values)
+    assert b.dims == ('view',)
+    assert b.coords == [('lateral',), ('medial',), ('dorsal',)]
+    assert b.values == values
+
+
+def test_batch_along_length_mismatch_raises():
+    with pytest.raises(ValueError):
+        Batch.along('view', ['a', 'b'], ['x', 'y', 'z'])
+
+
+def test_batch_along_non_hashable_coord_raises():
+    with pytest.raises(TypeError):
+        Batch.along('view', [['a'], ['b']], ['x', 'y'])
+
+
+def test_batch_positional_uses_integer_coords():
+    values = [object(), object(), object()]
+    b = Batch.positional('view_id', values)
+    assert b.dims == ('view_id',)
+    assert b.coords == [(0,), (1,), (2,)]
+    assert b.values == values
+
+
+def test_batch_along_pairs_non_hashable_values_in_map_over():
+    """End-to-end: Map.over a hashable dim while pairing
+    non-hashable payloads via Batch.along — the canonical idiom
+    for "render N maps with distinct rgba per iteration."
+    """
+    class _Unhashable:
+        __hash__ = None  # type: ignore[assignment]
+        def __init__(self, tag):
+            self.tag = tag
+
+    seen = []
+
+    def render(rgba, view):
+        seen.append((view, rgba.tag))
+        return 1
+
+    p = Primitive(render, output_spec=('actor',))
+    i = p.bind(__read_map__={'rgba': 'rgba', 'view': 'view'})
+    m = Map.over('view')(i)
+    pipe = Conveyance([m], returns=('actor',), name='paired')
+
+    views = ['lateral', 'medial', 'dorsal']
+    rgbas = [_Unhashable(0), _Unhashable(1), _Unhashable(2)]
+    pipe(view=views, rgba=Batch.along('view', views, rgbas))
+    assert seen == [('lateral', 0), ('medial', 1), ('dorsal', 2)]
+
+
+# ---------------------------------------------------------------------------
+# Map.over with non-hashable list values: helpful error
+# ---------------------------------------------------------------------------
+
+
+def test_map_over_non_hashable_values_raises_helpful_error():
+    """A user who writes ``Map.over('rgba')`` with a list of
+    arrays should see an error pointing at Batch.along /
+    Batch.positional rather than a cryptic dict-key TypeError
+    from deep inside iteration.
+    """
+    class _Unhashable:
+        __hash__ = None  # type: ignore[assignment]
+
+    def render(x):
+        return 1
+
+    p = Primitive(render, output_spec=('out',))
+    i = p.bind(__read_map__={'x': 'x'})
+    m = Map.over('x')(i)
+    pipe = Conveyance([m], returns=('out',), name='bad')
+
+    with pytest.raises(TypeError) as exc:
+        pipe(x=[_Unhashable(), _Unhashable()])
+    msg = str(exc.value)
+    assert 'Map dim' in msg
+    assert 'hashable' in msg
+    # The error should point at the fix.
+    assert 'Batch.along' in msg or 'Batch.positional' in msg

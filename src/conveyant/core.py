@@ -1301,8 +1301,33 @@ class State:
                     (value.dims, list(value.coords))
                 )
             else:
+                levels = avail_levels[src]
+                # Validate hashability up-front: Map.over's
+                # coords must be hashable because they become
+                # dict keys later. The error message points
+                # users at Batch.along / Batch.positional, the
+                # canonical fixes when iterating non-hashable
+                # payloads.
+                for i, lvl in enumerate(levels):
+                    try:
+                        hash(lvl)
+                    except TypeError:
+                        raise TypeError(
+                            f'Cannot iterate over Map dim '
+                            f'{src!r}: its value at index {i} '
+                            f'is of non-hashable type '
+                            f'{type(lvl).__name__!s}. Map.over '
+                            f'coords must be hashable. Use '
+                            f'``Batch.along({src!r}, '
+                            f'hashable_coords, values)`` to '
+                            f'pair non-hashable per-iteration '
+                            f'data with a hashable Map dim, or '
+                            f'``Batch.positional({src!r}, '
+                            f'values)`` to iterate by integer '
+                            f'position.'
+                        ) from None
                 per_source.append(
-                    ((src,), [(lvl,) for lvl in avail_levels[src]])
+                    ((src,), [(lvl,) for lvl in levels])
                 )
 
         cols = sum((c for c, _ in per_source), ())
@@ -1500,6 +1525,104 @@ class Batch:
 
     def __repr__(self) -> str:
         return f"Batch({', '.join(self.dims)})[{len(self)} levels]"
+
+    # ------------------------------------------------------------------
+    # Construction sugar
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def along(
+        cls,
+        dim: str,
+        coords: Sequence[Any],
+        values: Sequence[Any],
+    ) -> 'Batch':
+        """Build a single-dim Batch from explicit coords and values.
+
+        The two sequences must be the same length. Each ``coords[i]``
+        must be hashable (it becomes the iteration coord), but
+        ``values[i]`` can be any object — including arrays, tensors,
+        or other non-hashable payloads.
+
+        This is the idiomatic way to pair non-hashable per-iteration
+        data with a ``Map.over(dim)`` that iterates over hashable
+        labels::
+
+            views = ['lateral', 'medial', 'dorsal']
+            pipe(
+                view=views,
+                rgba=Batch.along('view', views, [r0, r1, r2]),
+            )
+
+        The Map over ``view`` iterates over the strings; conveyant
+        zips the ``rgba`` Batch on the matching coords, so each call
+        to the inner instruction receives the paired ``rgba``.
+
+        Parameters
+        ----------
+        dim : str
+            Name of the dimension this Batch spans.
+        coords : Sequence[Any]
+            Hashable iteration coordinates, one per value.
+        values : Sequence[Any]
+            Per-iteration payloads. May be unhashable.
+
+        Returns
+        -------
+        Batch
+            A Batch with ``dims=(dim,)``, ``coords=[(c,) for c in
+            coords]``, ``values=list(values)``.
+        """
+        coords_list = list(coords)
+        values_list = list(values)
+        if len(coords_list) != len(values_list):
+            raise ValueError(
+                f'Batch.along: coords and values must have the '
+                f'same length; got {len(coords_list)} coords and '
+                f'{len(values_list)} values.'
+            )
+        for i, c in enumerate(coords_list):
+            try:
+                hash(c)
+            except TypeError:
+                raise TypeError(
+                    f'Batch.along: coord at index {i} is of type '
+                    f'{type(c).__name__!s}, which is not hashable. '
+                    f'Coords must be hashable so Map.over can pair '
+                    f'them across iterations.'
+                ) from None
+        return cls(
+            dims=(dim,),
+            coords=[(c,) for c in coords_list],
+            values=values_list,
+        )
+
+    @classmethod
+    def positional(
+        cls,
+        dim: str,
+        values: Sequence[Any],
+    ) -> 'Batch':
+        """Build a Batch keyed positionally on ``dim``.
+
+        Equivalent to ``Batch.along(dim, range(len(values)), values)``.
+        Use when the iteration is naturally indexed by integer
+        position rather than a meaningful label::
+
+            pipe(
+                view_id=[0, 1, 2],
+                rgba=Batch.positional('view_id', [r0, r1, r2]),
+            )
+
+        Map over ``view_id`` then iterates ``(0,), (1,), (2,)`` and
+        sees the paired ``rgba`` values.
+        """
+        values_list = list(values)
+        return cls(
+            dims=(dim,),
+            coords=[(i,) for i in range(len(values_list))],
+            values=values_list,
+        )
 
 
 @dataclasses.dataclass(frozen=True)

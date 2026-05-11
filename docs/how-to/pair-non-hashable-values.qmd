@@ -1,0 +1,117 @@
+---
+title: "Pair non-hashable values with a Map iteration"
+---
+
+**Problem:** you want to feed a list of non-hashable per-iteration
+payloads (numpy arrays, GPU tensors, custom objects without
+`__hash__`) into a `Map.over` iteration, paired with each iteration
+coord.
+
+## Why the obvious thing doesn't work
+
+`Map.over(dim_name)` iterates over the values bound to
+`state.values[dim_name]` and uses each value as the iteration
+**coord** — Batch coords become dict keys downstream, so they must
+be hashable. If you write
+
+```python
+m = Map.over('rgba')(inst)
+pipe(rgba=[arr0, arr1, arr2])  # numpy arrays — unhashable!
+```
+
+conveyant raises a `TypeError` at composition time:
+
+> Cannot iterate over Map dim `'rgba'`: its value at index 0 is of
+> non-hashable type `ndarray`. Map.over coords must be hashable.
+> Use `Batch.along('rgba', hashable_coords, values)` to pair
+> non-hashable per-iteration data with a hashable Map dim, or
+> `Batch.positional('rgba', values)` to iterate by integer position.
+
+## Solution 1: pair with a hashable label dim (`Batch.along`)
+
+The idiomatic pattern is to choose a *separate*, hashable dim as
+the Map axis, then pair the non-hashable payloads with it using
+`Batch.along`:
+
+```python
+from conveyant import Batch, Conveyance, Map, Primitive
+
+def render(rgba, view):
+    ...  # one rendering call per (rgba, view) pair
+
+p = Primitive(render, output_spec=('actor',))
+i = p.bind(__read_map__={'rgba': 'rgba', 'view': 'view'})
+m = Map.over('view')(i)
+pipe = Conveyance([m], returns=('actor',))
+
+views = ['lateral', 'medial', 'dorsal']
+pipe(
+    view=views,
+    rgba=Batch.along('view', views, [arr0, arr1, arr2]),
+)
+```
+
+`Batch.along(dim, coords, values)` builds a one-dim `Batch` whose
+coords are the hashable labels and whose values are the (possibly
+unhashable) payloads. Conveyant's iteration uses Batch coords to
+pair state-keys across iterations, so each call to `render`
+receives `rgba=arr_i` paired with `view='...'`.
+
+`coords` and `values` must have the same length; the coords must
+themselves be hashable (this is checked at construction time with
+a clear error).
+
+## Solution 2: iterate by integer position (`Batch.positional`)
+
+When the iteration is naturally positional — you don't have a
+meaningful label, just "the i-th element" — use
+`Batch.positional`:
+
+```python
+pipe(
+    view_id=[0, 1, 2],
+    rgba=Batch.positional('view_id', [arr0, arr1, arr2]),
+)
+```
+
+Equivalent to `Batch.along(dim, range(len(values)), values)`.
+
+## When you don't need either
+
+If every state-key in your call has hashable values (strings,
+ints, tuples of hashables), you can pass plain lists everywhere:
+
+```python
+pipe(view=['a', 'b'], threshold=[0.1, 0.5])
+```
+
+Conveyant's iteration treats each plain list as a positionally-
+coord'd one-dim source. `Batch.along` / `Batch.positional` are
+the escape hatches for the non-hashable case.
+
+## Multiple parallel payloads
+
+When several non-hashable state-keys all iterate along the same
+dim, build one `Batch.along` per state-key, keyed on the same
+coords:
+
+```python
+views = ['lateral', 'medial', 'dorsal']
+pipe(
+    view=views,
+    rgba=Batch.along('view', views, [r0, r1, r2]),
+    overlay=Batch.along('view', views, [o0, o1, o2]),
+)
+```
+
+Each iteration of `Map.over('view')` then sees `(rgba_i,
+overlay_i)` paired with the current view.
+
+## Related
+
+- [`compose-pipelines.qmd`](compose-pipelines.qmd) — basic
+  composition surface.
+- [`map-and-reduce.qmd`](map-and-reduce.qmd) — Map/Reduce
+  fundamentals.
+- [`docs/explanation/dim-algebra.qmd`](../explanation/dim-algebra.qmd)
+  — why the dim/coord model is what it is.
