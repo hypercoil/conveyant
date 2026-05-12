@@ -1,5 +1,7 @@
 """Conveyant — introspectable instruction-graph compositional engine."""
 from .core import (
+    Scope,
+    bind_under,
     DEFAULT_INTERPRETER,
     ArgSpecConfig,
     ArgumentSpec,
@@ -47,6 +49,8 @@ from .core import (
 )
 
 __all__ = [
+    'Scope',
+    'bind_under',
     'ArgSpecConfig',
     'ArgumentSpec',
     'Batch',

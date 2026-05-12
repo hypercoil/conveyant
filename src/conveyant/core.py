@@ -14,6 +14,7 @@ from typing import (
     Iterable,
     Iterator,
     Mapping,
+    Optional,
     Protocol,
     Sequence,
     Tuple,
@@ -3304,3 +3305,220 @@ def lift_out(map_node: 'Map') -> 'InstructionProtocol':
         returns=inner.returns,
         name=inner.name,
     )
+
+
+# ---------------------------------------------------------------------------
+# Scope value object — namespacing for primitive parameters
+# ---------------------------------------------------------------------------
+#
+# A Scope is an immutable value object that renames a primitive's
+# input and output state-keys via a deterministic prefix. It
+# replaces the older idiom of hard-coding kwarg prefixes inside
+# primitive bodies — instead of a primitive referring to
+# ``surf_scalars_cmap`` directly, the primitive declares a
+# parameter ``cmap`` and the *caller* binds it under a
+# ``Scope(name='surf_scalars')`` value that supplies the prefix
+# at composition time.
+#
+# Conveyant doesn't impose any meaning on the ``family`` /
+# ``layer`` / ``defaults`` fields — downstream libraries (e.g.
+# hyve-core, hyve-neuro) use them for grouping, overlay-compositing
+# ordering, and presentation defaults respectively.
+
+
+# A small set of internal-purpose parameter names that scope
+# binding never renames. These are reserved by conveyant for
+# ArgumentSpec configuration.
+_SCOPE_RESERVED_PARAMS: frozenset[str] = frozenset({
+    "__interpreter__",
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class Scope:
+    """A namespace for primitive parameters.
+
+    Binding a primitive under a scope renames its parameters in
+    the conveyance's caller-facing surface — both inputs
+    (``__read_map__``) and outputs (``__write_map__``) gain the
+    scope's prefix.
+
+    Parameters
+    ----------
+    name : str
+        The scope name. Used as the kwarg prefix; ``cmap`` under
+        ``Scope(name='parcellation')`` becomes
+        ``parcellation_cmap``.
+    family : str
+        A free-form label downstream libraries use to group
+        scopes (e.g. ``'surf'``, ``'pts'``, ``'net'``).
+        Conveyant doesn't interpret this field.
+    layer : int
+        A free-form integer downstream libraries use for
+        overlay / compositing ordering. Conveyant doesn't
+        interpret this field.
+    defaults : tuple[tuple[str, Any], ...]
+        Per-scope presentation defaults (e.g. a default cmap).
+        Stored as a tuple-of-pairs to keep ``Scope`` hashable;
+        access via :attr:`defaults_dict` for a Mapping view.
+    protected : tuple[str, ...]
+        Primitive parameter names that should *not* be renamed.
+        Useful when a primitive takes a globally-shared input
+        (e.g. a template name) that the caller provides once,
+        not per-scope.
+
+    Notes
+    -----
+    Scopes are frozen and hashable, so the same scope value can
+    be reused across many primitives.
+    """
+
+    name: str
+    family: str = ""
+    layer: int = 0
+    defaults: tuple = ()
+    protected: tuple = ()
+
+    @property
+    def defaults_dict(self) -> Mapping[str, Any]:
+        """Return the per-scope presentation defaults as a Mapping."""
+        return dict(self.defaults)
+
+    def prefix(self, param: str) -> str:
+        """Return the state-key name for ``param`` under this scope.
+
+        Reserved internal names (``__interpreter__`` and the
+        scope's own ``protected`` list) pass through unchanged.
+        """
+        if param in _SCOPE_RESERVED_PARAMS:
+            return param
+        if param in self.protected:
+            return param
+        return f"{self.name}_{param}"
+
+    def output_prefix(self, output_key: str) -> str:
+        """Return the state-key name for an output key.
+
+        Defaults to the same convention as ``prefix``. Override
+        by subclassing or by passing an explicit ``write_map``
+        to ``bind``.
+        """
+        return self.prefix(output_key)
+
+    def bind(
+        self,
+        prim: Primitive,
+        *,
+        read_map: Optional[Mapping[str, str]] = None,
+        write_map: Optional[Mapping[str, str]] = None,
+        consumes: Optional[Iterable[str]] = None,
+        protected: Optional[Iterable[str]] = None,
+        **values: Any,
+    ) -> Instruction:
+        """Bind ``prim`` under this scope, returning an Instruction.
+
+        Builds an ``ArgumentSpec.__read_map__`` that renames each
+        primitive parameter via ``self.prefix``, and an
+        ``__write_map__`` that renames each output via
+        ``self.output_prefix``. Per-call ``read_map`` /
+        ``write_map`` entries override the scope-derived names.
+
+        Parameters
+        ----------
+        prim : Primitive
+            The primitive to bind.
+        read_map : Mapping[str, str], optional
+            Per-call overrides for the input read map.
+        write_map : Mapping[str, str], optional
+            Per-call overrides for the output write map.
+        consumes : Iterable[str], optional
+            Forwarded to ``Primitive.bind`` as ``__consumes__``.
+        protected : Iterable[str], optional
+            Forwarded to ``Primitive.bind`` as ``__protected__``.
+        **values
+            Per-call bound values for primitive parameters.
+            Forwarded to ``Primitive.bind``.
+
+        Returns
+        -------
+        Instruction
+            The bound, scope-renamed instruction.
+        """
+        read = self._scope_read_map(prim, read_map or {})
+        write = self._scope_write_map(prim, write_map or {})
+        bind_kwargs: dict = {
+            "__read_map__": read,
+            "__write_map__": write,
+        }
+        if consumes is not None:
+            bind_kwargs["__consumes__"] = tuple(consumes)
+        if protected is not None:
+            bind_kwargs["__protected__"] = tuple(protected)
+        bind_kwargs.update(values)
+        return prim.bind(**bind_kwargs)
+
+    def _scope_read_map(
+        self, prim: Primitive, overrides: Mapping[str, str],
+    ) -> Mapping[str, str]:
+        """Build the input read map for ``prim`` under this scope."""
+        names = list(prim.signature.parameters.keys())
+        out: dict = {}
+        for param in names:
+            if param in overrides:
+                out[param] = overrides[param]
+            elif param in self.protected or param in _SCOPE_RESERVED_PARAMS:
+                continue
+            else:
+                out[param] = self.prefix(param)
+        for k, v in overrides.items():
+            out.setdefault(k, v)
+        return out
+
+    def _scope_write_map(
+        self, prim: Primitive, overrides: Mapping[str, str],
+    ) -> Mapping[str, str]:
+        """Build the output write map for ``prim`` under this scope."""
+        out_keys = list(prim.signature.output_schema.keys())
+        out: dict = {}
+        for key in out_keys:
+            if key in overrides:
+                out[key] = overrides[key]
+            elif key in self.protected or key in _SCOPE_RESERVED_PARAMS:
+                continue
+            else:
+                out[key] = self.output_prefix(key)
+        for k, v in overrides.items():
+            out.setdefault(k, v)
+        return out
+
+    def with_protected(self, *params: str) -> "Scope":
+        """Return a copy of this scope with extra protected params.
+
+        Extends (does not replace) the existing ``protected`` tuple.
+        """
+        combined = tuple(dict.fromkeys(self.protected + tuple(params)))
+        return dataclasses.replace(self, protected=combined)
+
+    def with_layer(self, layer: int) -> "Scope":
+        """Return a copy of this scope with a different ``layer`` index."""
+        return dataclasses.replace(self, layer=layer)
+
+    def with_defaults(self, **defaults: Any) -> "Scope":
+        """Return a copy of this scope with merged presentation defaults."""
+        merged: dict = dict(self.defaults)
+        merged.update(defaults)
+        return dataclasses.replace(self, defaults=tuple(merged.items()))
+
+
+def bind_under(
+    prim: Primitive,
+    scope: Scope,
+    **kwargs: Any,
+) -> Instruction:
+    """Functional alias for :meth:`Scope.bind`.
+
+    Equivalent to ``scope.bind(prim, **kwargs)`` — provided so
+    that scope binding reads naturally in a chain-style
+    pipeline definition.
+    """
+    return scope.bind(prim, **kwargs)
