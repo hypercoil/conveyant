@@ -1826,6 +1826,19 @@ class Instruction:
     argspec: ArgumentSpec = dataclasses.field(
         default_factory=ArgumentSpec.assign,
     )
+    # Optional backlink to the Scope this Instruction was bound
+    # under. Populated by ``Scope.bind`` (and only by it); for
+    # Instructions constructed via ``Primitive.bind`` directly,
+    # remains None. Downstream tooling — most importantly the
+    # Phase 6 overlay-stacking auto-pass in hyve-core — uses this
+    # to recover the originating namespace + layer index without
+    # heuristic prefix-matching. Pure data; conveyant itself never
+    # reads this field.
+    #
+    # TODO(docs): the conveyant docs build should describe this
+    # field (and link to hyve's OVERLAY_DESIGN.md §4 / §6 Q-OVL-1
+    # for the rationale).
+    scope: Optional["Scope"] = None
 
     @cached_property
     def signature(self) -> PrimitiveSignature:
@@ -3320,10 +3333,13 @@ def lift_out(map_node: 'Map') -> 'InstructionProtocol':
 # ``Scope(name='surf_scalars')`` value that supplies the prefix
 # at composition time.
 #
-# Conveyant doesn't impose any meaning on the ``family`` /
-# ``layer`` / ``defaults`` fields — downstream libraries (e.g.
-# hyve-core, hyve-neuro) use them for grouping, overlay-compositing
-# ordering, and presentation defaults respectively.
+# The base class here carries only the mechanism: ``name``,
+# ``protected``, and the rename/bind helpers. Domain-specific
+# fields (presentation defaults, overlay layer indices, family
+# tags) live on downstream subclasses — ``hyve_core``'s
+# ``LayeredScope`` is the canonical example. Conveyant itself
+# never introspects subclass fields; the overlay auto-pass etc.
+# read them via ``getattr(..., 'layer', None)`` duck-typing.
 
 
 # A small set of internal-purpose parameter names that scope
@@ -3349,18 +3365,6 @@ class Scope:
         The scope name. Used as the kwarg prefix; ``cmap`` under
         ``Scope(name='parcellation')`` becomes
         ``parcellation_cmap``.
-    family : str
-        A free-form label downstream libraries use to group
-        scopes (e.g. ``'surf'``, ``'pts'``, ``'net'``).
-        Conveyant doesn't interpret this field.
-    layer : int
-        A free-form integer downstream libraries use for
-        overlay / compositing ordering. Conveyant doesn't
-        interpret this field.
-    defaults : tuple[tuple[str, Any], ...]
-        Per-scope presentation defaults (e.g. a default cmap).
-        Stored as a tuple-of-pairs to keep ``Scope`` hashable;
-        access via :attr:`defaults_dict` for a Mapping view.
     protected : tuple[str, ...]
         Primitive parameter names that should *not* be renamed.
         Useful when a primitive takes a globally-shared input
@@ -3370,19 +3374,14 @@ class Scope:
     Notes
     -----
     Scopes are frozen and hashable, so the same scope value can
-    be reused across many primitives.
+    be reused across many primitives. Downstream libraries that
+    need additional fields (presentation defaults, overlay layer
+    indices, …) should subclass ``Scope`` rather than carrying
+    that state inside the base — see ``hyve_core.scope.LayeredScope``.
     """
 
     name: str
-    family: str = ""
-    layer: int = 0
-    defaults: tuple = ()
     protected: tuple = ()
-
-    @property
-    def defaults_dict(self) -> Mapping[str, Any]:
-        """Return the per-scope presentation defaults as a Mapping."""
-        return dict(self.defaults)
 
     def prefix(self, param: str) -> str:
         """Return the state-key name for ``param`` under this scope.
@@ -3455,7 +3454,12 @@ class Scope:
         if protected is not None:
             bind_kwargs["__protected__"] = tuple(protected)
         bind_kwargs.update(values)
-        return prim.bind(**bind_kwargs)
+        instruction = prim.bind(**bind_kwargs)
+        # Backlink: record the originating Scope so downstream
+        # tooling (e.g. hyve's overlay-stacking auto-pass) can
+        # recover the namespace + layer index without resorting
+        # to heuristic prefix matching. See ``Instruction.scope``.
+        return dataclasses.replace(instruction, scope=self)
 
     def _scope_read_map(
         self, prim: Primitive, overrides: Mapping[str, str],
@@ -3495,19 +3499,11 @@ class Scope:
         """Return a copy of this scope with extra protected params.
 
         Extends (does not replace) the existing ``protected`` tuple.
+        Returns the same subclass as ``self`` — subclasses inherit
+        this method unchanged.
         """
         combined = tuple(dict.fromkeys(self.protected + tuple(params)))
         return dataclasses.replace(self, protected=combined)
-
-    def with_layer(self, layer: int) -> "Scope":
-        """Return a copy of this scope with a different ``layer`` index."""
-        return dataclasses.replace(self, layer=layer)
-
-    def with_defaults(self, **defaults: Any) -> "Scope":
-        """Return a copy of this scope with merged presentation defaults."""
-        merged: dict = dict(self.defaults)
-        merged.update(defaults)
-        return dataclasses.replace(self, defaults=tuple(merged.items()))
 
 
 def bind_under(

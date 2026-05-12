@@ -142,6 +142,17 @@ A non-exhaustive list of subtle invariants:
 
 - Public API change → update the relevant how-to recipe and the
   reference (auto-regenerated).
+
+### Pending docs work
+
+- **`Instruction.scope` field** (added alongside Scope upstreaming).
+  Optional backlink to the `Scope` an instruction was bound under;
+  populated by `Scope.bind`, `None` for instructions built via
+  `Primitive.bind` directly. Used by downstream tooling (notably
+  hyve's overlay-stacking auto-pass) to recover the originating
+  namespace + layer index without heuristic prefix matching.
+  Reference docs should describe the field; the rationale is at
+  `hyve/OVERLAY_DESIGN.md` §4 / §6 (Q-OVL-1) in the hyve repo.
 - Behavioural semantics change → update the explanation
   document.
 - New abstraction → update both the design-rationale and any
