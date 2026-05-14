@@ -542,7 +542,9 @@ class Primitive:
 
         signature = inspect.signature(self.fn)
         raw_annot = signature.return_annotation
-        annot_types = self.normalise_annot_types(raw_annot, name=name)
+        annot_types = self.normalise_annot_types(
+            raw_annot, name=name, fn=self.fn,
+        )
         normalised_output_spec = self.resolve_output_spec(
             output_spec=output_spec,
             annot_types=annot_types,
@@ -657,9 +659,27 @@ class Primitive:
     def normalise_annot_types(
         annot: Any,
         name: str = "",
+        fn: Any = None,
     ) -> Tuple[Type] | None:
         if annot is inspect.Signature.empty:
             return None
+
+        # Resolve string-form forward refs (from ``from __future__
+        # import annotations``) via the function's type hints so
+        # downstream ``get_origin``/``get_args`` see real generics
+        # — not opaque strings. This matters for multi-output
+        # primitives whose return annotation is ``tuple[T1, T2,
+        # ...]``: without resolution the tuple stays a string and
+        # the output_schema collapses to ``{key0: 'tuple[...]',
+        # key1: Any, ...}`` instead of one type per key.
+        if isinstance(annot, str) and fn is not None:
+            try:
+                import typing as _typing
+                hints = _typing.get_type_hints(fn)
+                if "return" in hints:
+                    annot = hints["return"]
+            except Exception:
+                pass
 
         origin = get_origin(annot)
         if origin is tuple:
@@ -2090,6 +2110,42 @@ class Map:
             )
 
         return _map
+
+    @classmethod
+    def each_over(cls, *dims, **dim_map) -> callable:
+        """Wrap multiple instructions in ``Map.over(*dims)`` at once.
+
+        Sugar for the common pattern where every instruction in
+        a section of a plotdef iterates over the same dims::
+
+            plotdef(
+                *Map.each_over("hemi")(
+                    surf_from_archive(surf),
+                    surf_scalars_from_freesurfer(curv),
+                    apply_cmap(curv),
+                    render_prim.bind(),
+                ),
+            )
+
+        is equivalent to::
+
+            plotdef(
+                Map.over("hemi")(surf_from_archive(surf)),
+                Map.over("hemi")(surf_scalars_from_freesurfer(curv)),
+                Map.over("hemi")(apply_cmap(curv)),
+                Map.over("hemi")(render_prim.bind()),
+            )
+
+        Returns a ``tuple`` of ``Map``-wrapped instructions in
+        the same order as the input. Spread into the plotdef
+        with ``*``.
+        """
+        single = cls.over(*dims, **dim_map)
+
+        def _wrap(*instructions: InstructionProtocol) -> tuple:
+            return tuple(single(inst) for inst in instructions)
+
+        return _wrap
 
     @cached_property
     def _raw_signature(self) -> PrimitiveSignature:
