@@ -226,14 +226,16 @@ def _resolve_one(
             prim_to_state_read=new_read_map,
         )
         return dataclasses.replace(instr, argspec=new_argspec)
-    # Wrapper instructions (``Map``, ``Reduce``, …) hold their
-    # leaf instruction at ``.instruction``. Recurse and replace.
-    inner = getattr(instr, "instruction", None)
-    if inner is not None:
+    # Wrapper instructions hold their leaf at ``.instruction``
+    # (Map) or ``.inner`` (Reduce). Recurse via whichever exists.
+    for attr in ("instruction", "inner"):
+        inner = getattr(instr, attr, None)
+        if inner is None:
+            continue
         new_inner = _resolve_one(inner, state_types, handler)
         if new_inner is inner:
             return instr
-        return dataclasses.replace(instr, instruction=new_inner)
+        return dataclasses.replace(instr, **{attr: new_inner})
     return instr
 
 
@@ -347,14 +349,19 @@ def _register_outputs(
 def _leaf_instruction(instr: "InstructionProtocol"):
     """Return the leaf ``Instruction`` underlying ``instr``.
 
-    For an :class:`Instruction`, return it. For wrappers
-    (:class:`Map`, etc.), recurse into ``.instruction``.
+    For an :class:`Instruction`, return it. For wrappers, recurse
+    into the inner instruction. Map exposes its inner via
+    ``.instruction``; Reduce exposes its inner via ``.inner``;
+    other wrappers may add more attributes — we check both names.
     Returns ``None`` if no leaf is reachable (defensive).
     """
     from .core import Instruction
     if isinstance(instr, Instruction):
         return instr
-    inner = getattr(instr, "instruction", None)
+    inner = (
+        getattr(instr, "instruction", None)
+        or getattr(instr, "inner", None)
+    )
     if inner is None:
         return None
     return _leaf_instruction(inner)

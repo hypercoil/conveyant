@@ -118,6 +118,54 @@ def test_primitive_annot_collision_handler():
     annot = p.output_schema
     assert annot == {"sum": int}
 
+
+def test_primitive_resolves_string_tuple_return_annotation():
+    """Multi-output ``tuple[T1, T2]`` return annotations supplied
+    in string form (e.g., via ``from __future__ import
+    annotations``) must resolve into per-output-key types.
+
+    Regression test: previously the unresolved string annotation
+    bypassed ``get_origin``/``get_args`` (which return ``None``
+    for strings) and the output_schema collapsed to
+    ``{key0: '<the whole tuple string>', key1: Any, ...}``.
+    Downstream type-resolution machinery then couldn't track any
+    of the outputs.
+    """
+    # Quoted annotation simulates `from __future__ import
+    # annotations`: ``inspect.signature(...).return_annotation``
+    # returns the literal string.
+    def split(x: int) -> "tuple[int, str]":
+        return x, str(x)
+
+    p = Primitive(split, output_spec=("count", "label"))
+    assert p.output_schema == {"count": int, "label": str}
+
+
+def test_primitive_string_tuple_annot_with_dict_output_spec():
+    """The dict ``output_spec`` path also handles string-form
+    tuple annotations: the types resolve and ``resolve_annot_collisions``
+    sees per-key types instead of indexing past the end of a
+    1-element annotation tuple.
+    """
+    def split(x: int) -> "tuple[int, str]":
+        return x, str(x)
+
+    # User supplies their own dict spec — should match the
+    # resolved annotation types and not warn.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        p = Primitive(split, output_spec={"count": int, "label": str})
+    assert p.output_schema == {"count": int, "label": str}
+
+
+def test_primitive_string_three_element_tuple_annot():
+    """Tuple resolution handles arbitrary arity, not just 2."""
+    def triple(x: int) -> "tuple[int, str, float]":
+        return x, str(x), float(x)
+
+    p = Primitive(triple, output_spec=("a", "b", "c"))
+    assert p.output_schema == {"a": int, "b": str, "c": float}
+
 def test_variadic_primitive():
 
     def variadic_adder(*args: int, **kwargs: int) -> int:
@@ -663,6 +711,80 @@ def test_map_instruction_basic():
         (2,): 12,
         (3,): 13,
     }
+
+
+def test_map_each_over_wraps_each_instruction():
+    """``Map.each_over(*dims)(*instructions)`` is sugar for
+    applying ``Map.over(*dims)`` to each instruction independently.
+
+    Contract:
+    1. Returns a tuple of the same length as ``instructions``,
+       order-preserving.
+    2. Every element is a ``Map``.
+    3. Each ``Map`` wraps the corresponding input instruction.
+    4. Each ``Map`` is configured to iterate over the same dim(s).
+    """
+    p_add = Primitive(adder, output_spec=("sum",))
+    p_mix = Primitive(mixer, output_spec=("lsum", "rsum"))
+    i_add = p_add.bind(__read_map__={"a": "x", "b": "y"})
+    i_mix = p_mix.bind(__read_map__={"a": "x", "b": "y", "c": "z"})
+
+    wrapped = Map.each_over("x")(i_add, i_mix)
+
+    assert isinstance(wrapped, tuple)
+    assert len(wrapped) == 2
+    for w, inst in zip(wrapped, (i_add, i_mix)):
+        assert isinstance(w, Map)
+        assert w.instruction is inst
+        # Each Map iterates over the named input dim.
+        assert "x" in w.spec.inputs.unique
+
+
+def test_map_each_over_runs_equivalently_to_independent_over():
+    """End-to-end equivalence: ``each_over(d)(i1, i2)`` produces
+    the same results as ``Map.over(d)(i1), Map.over(d)(i2)``
+    composed into a Conveyance."""
+    p = Primitive(adder, output_spec=("sum",))
+    i1 = p.bind(__read_map__={"a": "x", "b": "p"})
+    # Second step reads ``x`` (the iterated input) and ``sum``
+    # (an iterated upstream output) — gives us a useful end-to-end
+    # check that each_over preserves the per-element iteration
+    # semantics across multiple steps.
+    i2 = p.bind(__read_map__={"a": "x", "b": "sum"})
+
+    each = Conveyance(
+        instructions=Map.each_over("x")(i1, i2),
+        returns=("sum",),
+    )
+    indep = Conveyance(
+        instructions=(Map.over("x")(i1), Map.over("x")(i2)),
+        returns=("sum",),
+    )
+
+    kwargs = {"x": [1, 2, 3], "p": 10}
+    each_out = each(**kwargs)["sum"].map["x"]
+    indep_out = indep(**kwargs)["sum"].map["x"]
+    assert each_out == indep_out
+
+
+def test_map_each_over_multi_dim():
+    """``each_over`` accepts multiple iteration dims, like
+    ``Map.over``. The wrapped Maps iterate over the product."""
+    p = Primitive(adder, output_spec=("sum",))
+    i = p.bind(__read_map__={"a": "x", "b": "y"})
+
+    (wrapped,) = Map.each_over("x", "y")(i)
+
+    assert isinstance(wrapped, Map)
+    assert "x" in wrapped.spec.inputs.unique
+    assert "y" in wrapped.spec.inputs.unique
+
+
+def test_map_each_over_empty_instructions():
+    """``each_over(dim)()`` (no instructions) returns an empty
+    tuple — useful when callers splat a possibly-empty list."""
+    wrapped = Map.each_over("x")()
+    assert wrapped == ()
 
 def test_map_instruction_mixer():
     p = Primitive(mixer, output_spec=("lsum", "rsum"))

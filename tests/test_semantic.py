@@ -6,7 +6,9 @@ import pytest
 from conveyant import (
     AmbiguousSemanticTypeMatch,
     Conveyance,
+    Map,
     Primitive,
+    Reduce,
     Scope,
     SemanticType,
     TypeResolutionHandler,
@@ -272,3 +274,113 @@ class TestEndToEnd:
             "frame(surface:example.gii, "
             "rgba:scalars:example.gii@surface:example.gii)"
         )
+
+
+# ---------------------------------------------------------------------------
+# Wrapper recursion — Map (.instruction) and Reduce (.inner)
+# ---------------------------------------------------------------------------
+#
+# The resolver must walk into wrapper instructions to (a) resolve
+# the leaf's read_map and (b) register the leaf's outputs in the
+# state-type map for downstream readers. ``Map`` exposes its
+# inner via ``.instruction``; ``Reduce`` exposes its inner via
+# ``.inner``. The resolver tries both names so any future
+# wrapper that uses either attribute Just Works.
+
+
+def _stack_two(left: RGBA, right: RGBA) -> RGBA:
+    """Toy two-layer 'composite' that exists purely so we can
+    annotate the inner of a ``Reduce``-style wrapper."""
+    return f"composite({left}+{right})"
+
+
+_stack_prim = Primitive(_stack_two, output_spec={"rgba": RGBA})
+
+
+class TestWrapperRecursion:
+    def test_map_wrapper_resolves_leaf_reads(self):
+        # A scope-bound leaf wrapped in ``Map.over``. The leaf's
+        # default read_map points at scope-prefixed keys that
+        # *don't* exist upstream; the resolver must descend
+        # through ``Map.instruction`` and rewrite those reads
+        # against the upstream un-scoped writers via type match.
+        surf_inst = _surf_prim.bind()
+        scalars_inst = _scalars_prim.bind()
+        color_inst = _color_prim.bind()
+        # Bind under a scope so the read_map starts non-identity.
+        scope = Scope(name="view")
+        mapped_render = Map.over("frame_idx")(scope.bind(_render_prim))
+        resolved = resolve_semantic_types(
+            [surf_inst, scalars_inst, color_inst, mapped_render],
+        )
+        # Leaf's read_map should now route ``surface`` to the
+        # actual upstream write-key, not the default
+        # ``view_surface``.
+        leaf = resolved[-1].instruction
+        rm = dict(leaf.argspec.prim_to_state_read)
+        assert rm["surface"] == "surface"
+        assert rm["rgba"] == "rgba"
+
+    def test_reduce_wrapper_registers_outputs(self):
+        # Resolver must descend through ``Reduce.inner`` to read
+        # the leaf primitive's output_schema, otherwise the
+        # composite's output type vanishes from state_types and
+        # downstream typed reads can't find it.
+        #
+        # Before the ``.inner`` fix this raised "no candidate"
+        # for the render's ``rgba`` read. After the fix the
+        # composite is one of the candidates — verifiable via
+        # the ambiguity error: it now lists the composite key
+        # ``rgba`` alongside the seeded ``a_rgba`` / ``b_rgba``.
+        reducer = Reduce.over("layer", reducer=lambda xs: xs)(
+            _stack_prim.bind(
+                __read_map__={"left": "a_rgba", "right": "b_rgba"},
+            ),
+        )
+        render = Scope(name="view").bind(_render_prim)
+        with pytest.raises(
+            AmbiguousSemanticTypeMatch, match="'rgba'",
+        ) as excinfo:
+            resolve_semantic_types(
+                [reducer, render],
+                initial_state_types={
+                    "surf": Surface,
+                    "a_rgba": RGBA,
+                    "b_rgba": RGBA,
+                },
+            )
+        # The composite state-key written by the reducer must
+        # appear in the candidate list — that's what proves
+        # ``_register_outputs`` walked through ``Reduce.inner``.
+        assert "'rgba'" in str(excinfo.value)
+        # With RECENT_WINS the most-recently registered
+        # candidate (the composite) is selected.
+        resolved = resolve_semantic_types(
+            [reducer, render],
+            handler=TypeResolutionHandler.RECENT_WINS,
+            initial_state_types={
+                "surf": Surface,
+                "a_rgba": RGBA,
+                "b_rgba": RGBA,
+            },
+        )
+        rm = dict(resolved[-1].argspec.prim_to_state_read)
+        assert rm["surface"] == "surf"
+        assert rm["rgba"] == "rgba"
+
+    def test_reduce_wrapper_resolves_its_own_leaf_reads(self):
+        # The reducer's inner leaf takes Surface + RGBA inputs.
+        # Wrap a scope-bound leaf in Reduce; the resolver
+        # rewrites the leaf's read_map through ``.inner``.
+        scope = Scope(name="view")
+        reducer = Reduce.over("layer", reducer=lambda xs: xs)(
+            scope.bind(_render_prim),
+        )
+        resolved = resolve_semantic_types(
+            [_surf_prim.bind(), _scalars_prim.bind(),
+             _color_prim.bind(), reducer],
+        )
+        leaf = resolved[-1].inner
+        rm = dict(leaf.argspec.prim_to_state_read)
+        assert rm["surface"] == "surface"
+        assert rm["rgba"] == "rgba"
