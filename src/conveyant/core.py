@@ -2886,6 +2886,37 @@ class Conveyance:
         if composed:
             object.__setattr__(self, '__doc__', composed)
 
+    def with_resolved_types(
+        self,
+        handler: 'TypeResolutionHandler | None' = None,
+        *,
+        initial_state_types: 'Optional[Mapping[str, type]]' = None,
+    ) -> 'Conveyance':
+        """Return a copy with cross-instruction inputs auto-resolved.
+
+        See :func:`conveyant.semantic.resolve_semantic_types` for
+        the resolution rules and handler semantics. The default
+        handler is ``TypeResolutionHandler.RAISE`` — strict.
+
+        Instructions whose inputs lack :class:`SemanticType`
+        annotations pass through unchanged; the resolver is a
+        no-op for plain-typed primitives.
+        """
+        from .semantic import (
+            TypeResolutionHandler as _TRH,
+            resolve_semantic_types,
+        )
+        if handler is None:
+            handler = _TRH.RAISE
+        new_instructions = resolve_semantic_types(
+            self.instructions,
+            handler=handler,
+            initial_state_types=initial_state_types,
+        )
+        return dataclasses.replace(
+            self, instructions=list(new_instructions),
+        )
+
     @property
     def __signature__(self) -> inspect.Signature:
         return self.signature.signature

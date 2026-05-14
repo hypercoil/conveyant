@@ -1,4 +1,10 @@
 """Conveyant — introspectable instruction-graph compositional engine."""
+from .semantic import (
+    AmbiguousSemanticTypeMatch,
+    SemanticType,
+    TypeResolutionHandler,
+    resolve_semantic_types,
+)
 from .core import (
     Scope,
     bind_under,
@@ -90,9 +96,13 @@ __all__ = [
     'UnusedParameterHandler',
     'VariadicKWHandler',
     'WeaveType',
+    'AmbiguousSemanticTypeMatch',
+    'SemanticType',
+    'TypeResolutionHandler',
     'collapse_dims',
     'compose_dims',
     'compose_signature',
     'embed_dims',
     'lift_out',
+    'resolve_semantic_types',
 ]
