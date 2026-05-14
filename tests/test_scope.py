@@ -133,7 +133,8 @@ class TestBind:
     def test_overrides_in_read_map_take_precedence(self, loader_prim):
         s = Scope(name="parcellation")
         inst = s.bind(
-            loader_prim, read_map={"cifti": "parcellation_cifti_path"},
+            loader_prim,
+            __read_map__={"cifti": "parcellation_cifti_path"},
         )
         public = set(inst.signature.parameters.keys())
         assert "parcellation_cifti_path" in public

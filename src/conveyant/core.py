@@ -3408,10 +3408,10 @@ class Scope:
         self,
         prim: Primitive,
         *,
-        read_map: Optional[Mapping[str, str]] = None,
-        write_map: Optional[Mapping[str, str]] = None,
-        consumes: Optional[Iterable[str]] = None,
-        protected: Optional[Iterable[str]] = None,
+        __read_map__: Optional[Mapping[str, str]] = None,
+        __write_map__: Optional[Mapping[str, str]] = None,
+        __consumes__: Optional[Iterable[str]] = None,
+        __protected__: Optional[Iterable[str]] = None,
         **values: Any,
     ) -> Instruction:
         """Bind ``prim`` under this scope, returning an Instruction.
@@ -3419,21 +3419,29 @@ class Scope:
         Builds an ``ArgumentSpec.__read_map__`` that renames each
         primitive parameter via ``self.prefix``, and an
         ``__write_map__`` that renames each output via
-        ``self.output_prefix``. Per-call ``read_map`` /
-        ``write_map`` entries override the scope-derived names.
+        ``self.output_prefix``. Per-call ``__read_map__`` /
+        ``__write_map__`` entries override the scope-derived names.
+
+        The bind-control kwargs use the same dunder convention as
+        :meth:`Primitive.bind` — ``__read_map__``,
+        ``__write_map__``, ``__consumes__``, ``__protected__`` —
+        so they never collide with primitive parameter names
+        that happen to be called ``read_map`` / ``write_map`` /
+        etc. ``**values`` flow through as primitive-arg defaults
+        regardless of name.
 
         Parameters
         ----------
         prim : Primitive
             The primitive to bind.
-        read_map : Mapping[str, str], optional
+        __read_map__ : Mapping[str, str], optional
             Per-call overrides for the input read map.
-        write_map : Mapping[str, str], optional
+        __write_map__ : Mapping[str, str], optional
             Per-call overrides for the output write map.
-        consumes : Iterable[str], optional
-            Forwarded to ``Primitive.bind`` as ``__consumes__``.
-        protected : Iterable[str], optional
-            Forwarded to ``Primitive.bind`` as ``__protected__``.
+        __consumes__ : Iterable[str], optional
+            Forwarded to ``Primitive.bind``.
+        __protected__ : Iterable[str], optional
+            Forwarded to ``Primitive.bind``.
         **values
             Per-call bound values for primitive parameters.
             Forwarded to ``Primitive.bind``.
@@ -3443,16 +3451,16 @@ class Scope:
         Instruction
             The bound, scope-renamed instruction.
         """
-        read = self._scope_read_map(prim, read_map or {})
-        write = self._scope_write_map(prim, write_map or {})
+        read = self._scope_read_map(prim, __read_map__ or {})
+        write = self._scope_write_map(prim, __write_map__ or {})
         bind_kwargs: dict = {
             "__read_map__": read,
             "__write_map__": write,
         }
-        if consumes is not None:
-            bind_kwargs["__consumes__"] = tuple(consumes)
-        if protected is not None:
-            bind_kwargs["__protected__"] = tuple(protected)
+        if __consumes__ is not None:
+            bind_kwargs["__consumes__"] = tuple(__consumes__)
+        if __protected__ is not None:
+            bind_kwargs["__protected__"] = tuple(__protected__)
         bind_kwargs.update(values)
         instruction = prim.bind(**bind_kwargs)
         # Backlink: record the originating Scope so downstream
