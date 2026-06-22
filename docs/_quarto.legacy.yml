@@ -1,0 +1,37 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "conveyant"
+  description: >
+    Introspectable instruction-graph compositional engine.
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - text: Tutorials
+        menu:
+          - tutorials/getting-started.qmd
+          - tutorials/multiverse-pipeline.qmd
+      - text: How-to
+        menu:
+          - how-to/compose-pipelines.qmd
+          - how-to/map-and-reduce.qmd
+          - how-to/state-lens.qmd
+          - how-to/register-interpreter.qmd
+      - text: Reference
+        href: reference/index.qmd
+      - text: Explanation
+        menu:
+          - explanation/design-rationale.qmd
+          - explanation/dim-algebra.qmd
+          - explanation/lift-out.qmd
+          - explanation/purity-and-mutation.qmd
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+    code-overflow: wrap

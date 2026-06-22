@@ -1,0 +1,4 @@
+/*-- scss:defaults --*/
+// conveyant accent — the ONE library-specific visual knob. Must be listed before
+// federation.scss in the theme list so its $accent !default is overridden.
+$accent: #56d4dd;
